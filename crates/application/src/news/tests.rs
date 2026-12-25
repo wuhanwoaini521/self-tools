@@ -277,6 +277,12 @@ impl FakeNewsRepository {
                 summary: entry.summary.clone(),
                 is_read: false,
                 starred: false,
+                score: None,
+                reason: None,
+                one_liner: None,
+                tags: Vec::new(),
+                analyzed_at: None,
+                analysis_status: devtoolbox_core::news::NewsAnalysisStatus::Pending,
             });
             inserted += 1;
         }
@@ -410,6 +416,95 @@ impl NewsRepositoryPort for FakeNewsRepository {
     }
     fn unread_total(&self) -> Result<i64, String> {
         self.lock().unread_total()
+    }
+
+    fn pending_analysis_articles(&self, limit: i64) -> Result<Vec<NewsArticle>, String> {
+        let state = self.lock();
+        let mut rows: Vec<NewsArticle> = state
+            .articles
+            .iter()
+            .filter(|article| {
+                article.analysis_status == devtoolbox_core::news::NewsAnalysisStatus::Pending
+            })
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| {
+            b.published_at
+                .unwrap_or(i64::MIN)
+                .cmp(&a.published_at.unwrap_or(i64::MIN))
+                .then(b.id.cmp(&a.id))
+        });
+        rows.truncate(limit.max(0) as usize);
+        Ok(rows)
+    }
+
+    fn save_article_analysis(
+        &self,
+        article_id: i64,
+        result: &crate::news::analysis::NewsAnalysisResult,
+        analyzed_at: i64,
+    ) -> Result<(), String> {
+        let mut state = self.lock();
+        let article = state
+            .articles
+            .iter_mut()
+            .find(|article| article.id == article_id)
+            .ok_or_else(|| format!("news article {article_id} not found"))?;
+        article.score = Some(result.score);
+        article.reason = Some(result.reason.clone());
+        article.one_liner = Some(result.one_liner.clone());
+        article.tags = result.tags.clone();
+        article.analyzed_at = Some(analyzed_at);
+        article.analysis_status = devtoolbox_core::news::NewsAnalysisStatus::Analyzed;
+        Ok(())
+    }
+
+    fn mark_article_analysis_failed(
+        &self,
+        article_id: i64,
+        analyzed_at: i64,
+    ) -> Result<(), String> {
+        let mut state = self.lock();
+        let article = state
+            .articles
+            .iter_mut()
+            .find(|article| article.id == article_id)
+            .ok_or_else(|| format!("news article {article_id} not found"))?;
+        article.score = None;
+        article.reason = None;
+        article.one_liner = None;
+        article.tags.clear();
+        article.analyzed_at = Some(analyzed_at);
+        article.analysis_status = devtoolbox_core::news::NewsAnalysisStatus::Failed;
+        Ok(())
+    }
+
+    fn articles_for_brief(
+        &self,
+        start: i64,
+        end: i64,
+        limit: i64,
+    ) -> Result<Vec<NewsArticle>, String> {
+        let state = self.lock();
+        let mut rows: Vec<NewsArticle> = state
+            .articles
+            .iter()
+            .filter(|article| {
+                article
+                    .published_at
+                    .or(article.analyzed_at)
+                    .is_some_and(|at| at >= start && at < end)
+            })
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| {
+            b.published_at
+                .unwrap_or(i64::MIN)
+                .cmp(&a.published_at.unwrap_or(i64::MIN))
+                .then(b.id.cmp(&a.id))
+        });
+        rows.truncate(limit.max(0) as usize);
+        Ok(rows)
     }
 }
 
@@ -766,4 +861,214 @@ fn recommendations_never_subscribe_automatically() {
     let view = service.sources().expect("sources");
     assert!(view.sources.is_empty(), "推荐目录不得自动变成新闻源");
     assert!(service.latest(10).expect("latest").is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// AI 评分管线 / 每日简报（Fake LLM + 真实纯逻辑）
+// ---------------------------------------------------------------------------
+
+struct ScriptedNewsLlm {
+    configured: bool,
+    responses: Mutex<std::collections::VecDeque<Result<String, String>>>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl ScriptedNewsLlm {
+    fn new(configured: bool, responses: Vec<Result<String, String>>) -> Self {
+        Self {
+            configured,
+            responses: Mutex::new(responses.into_iter().collect()),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::news::analysis::NewsAnalysisLlmPort for ScriptedNewsLlm {
+    fn configured(&self) -> bool {
+        self.configured
+    }
+
+    async fn complete(&self, _system_prompt: &str, _user_prompt: &str) -> Result<String, String> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.responses
+            .lock()
+            .expect("responses lock")
+            .pop_front()
+            .unwrap_or_else(|| Err("no scripted response".to_string()))
+    }
+}
+
+fn analysis_service(
+    store: &Arc<FakeNewsRepository>,
+    llm: Arc<ScriptedNewsLlm>,
+    dir: &std::path::Path,
+) -> crate::news::analysis::NewsAnalysisService {
+    crate::news::analysis::NewsAnalysisService::new(
+        Arc::clone(store) as Arc<dyn NewsRepositoryPort>,
+        llm,
+        crate::news::rubric::NewsRubricStore::new(dir.join("news/rubrics")),
+        crate::news::analysis::NewsAnalysisConfig::default(),
+    )
+}
+
+#[test]
+fn analysis_repairs_once_on_invalid_json_then_persists() {
+    let store = Arc::new(FakeNewsRepository::new());
+    let source = store.seed_source("Wire", "https://wire.example/rss", NewsCategory::Tech);
+    store.seed_articles(source, &[entry("a", "AI story", 1_800_000_000)]);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let llm = Arc::new(ScriptedNewsLlm::new(
+        true,
+        vec![
+            Ok("这不是 JSON".to_string()),
+            Ok(r#"{"score": 8.5, "reason": "重要发布", "one_liner": "一句话摘要", "tags": ["AI"]}"#.to_string()),
+        ],
+    ));
+    let analysis = analysis_service(&store, Arc::clone(&llm), dir.path());
+    let report = block_on(analysis.analyze_pending(None)).expect("analyze");
+    assert_eq!(
+        report.status,
+        crate::news::analysis::NewsAnalysisRunStatus::Completed
+    );
+    assert_eq!(report.analyzed, 1);
+    assert_eq!(report.failed, 0);
+    assert_eq!(llm.calls(), 2, "解析失败必须修复重试一次");
+    let article = store.lock().articles[0].clone();
+    assert_eq!(article.score, Some(8.5));
+    assert_eq!(article.reason.as_deref(), Some("重要发布"));
+    assert_eq!(article.one_liner.as_deref(), Some("一句话摘要"));
+    assert_eq!(article.tags, vec!["AI".to_string()]);
+    assert_eq!(
+        article.analysis_status,
+        devtoolbox_core::news::NewsAnalysisStatus::Analyzed
+    );
+    assert!(article.analyzed_at.is_some());
+
+    // 增量：已分析的文章不再重复评分。
+    let second = block_on(analysis.analyze_pending(None)).expect("second");
+    assert_eq!(
+        second.status,
+        crate::news::analysis::NewsAnalysisRunStatus::NoPending
+    );
+    assert_eq!(llm.calls(), 2);
+}
+
+#[test]
+fn analysis_failure_after_repair_stores_null_and_does_not_block() {
+    let store = Arc::new(FakeNewsRepository::new());
+    let source = store.seed_source("Wire", "https://wire.example/rss", NewsCategory::Tech);
+    store.seed_articles(source, &[entry("a", "AI story", 1_800_000_000)]);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let llm = Arc::new(ScriptedNewsLlm::new(
+        true,
+        vec![
+            Ok("仍不是 JSON".to_string()),
+            Ok("还是不是 JSON".to_string()),
+        ],
+    ));
+    let analysis = analysis_service(&store, Arc::clone(&llm), dir.path());
+    let report = block_on(analysis.analyze_pending(None)).expect("analyze");
+    assert_eq!(
+        report.status,
+        crate::news::analysis::NewsAnalysisRunStatus::Completed
+    );
+    assert_eq!(report.analyzed, 0);
+    assert_eq!(report.failed, 1);
+    assert_eq!(llm.calls(), 2);
+    let article = store.lock().articles[0].clone();
+    assert_eq!(article.score, None);
+    assert_eq!(article.reason, None);
+    assert_eq!(article.one_liner, None);
+    assert!(article.tags.is_empty());
+    assert_eq!(
+        article.analysis_status,
+        devtoolbox_core::news::NewsAnalysisStatus::Failed
+    );
+}
+
+#[test]
+fn analysis_unconfigured_reports_status_without_touching_articles() {
+    let store = Arc::new(FakeNewsRepository::new());
+    let source = store.seed_source("Wire", "https://wire.example/rss", NewsCategory::Tech);
+    store.seed_articles(source, &[entry("a", "AI story", 1_800_000_000)]);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let llm = Arc::new(ScriptedNewsLlm::new(false, vec![]));
+    let analysis = analysis_service(&store, Arc::clone(&llm), dir.path());
+    let report = block_on(analysis.analyze_pending(None)).expect("analyze");
+    assert_eq!(
+        report.status,
+        crate::news::analysis::NewsAnalysisRunStatus::NotConfigured
+    );
+    assert!(!report.configured);
+    assert_eq!(llm.calls(), 0);
+    assert_eq!(
+        store.lock().articles[0].analysis_status,
+        devtoolbox_core::news::NewsAnalysisStatus::Pending
+    );
+}
+
+#[test]
+fn brief_service_filters_by_date_marks_relaxed_and_rejects_invalid_date() {
+    let store = Arc::new(FakeNewsRepository::new());
+    let tech = store.seed_source("IT之家", "https://ithome.example/rss", NewsCategory::Tech);
+    let china = store.seed_source("中新网", "https://china.example/rss", NewsCategory::China);
+    // 2024-02-29 00:00 UTC = 1_709_164_800.
+    let day = 1_709_164_800;
+    store.seed_articles(
+        tech,
+        &[
+            entry("a", "高分科技", day + 3_600),
+            entry("b", "低分科技", day + 7_200),
+            entry("c", "前一天", day - 60),
+        ],
+    );
+    store.seed_articles(china, &[entry("d", "高分中国", day + 10_000)]);
+    {
+        let mut state = store.lock();
+        let article = state
+            .articles
+            .iter_mut()
+            .find(|article| article.title == "高分科技")
+            .unwrap();
+        article.score = Some(9.0);
+        article.analysis_status = devtoolbox_core::news::NewsAnalysisStatus::Analyzed;
+        let article = state
+            .articles
+            .iter_mut()
+            .find(|article| article.title == "低分科技")
+            .unwrap();
+        article.score = Some(2.0);
+        article.analysis_status = devtoolbox_core::news::NewsAnalysisStatus::Analyzed;
+        let article = state
+            .articles
+            .iter_mut()
+            .find(|article| article.title == "高分中国")
+            .unwrap();
+        article.score = Some(7.0);
+        article.analysis_status = devtoolbox_core::news::NewsAnalysisStatus::Analyzed;
+    }
+    let service = service(&store);
+    let brief = service.brief(Some("2024-02-29")).expect("brief");
+    assert_eq!(brief.date, "2024-02-29");
+    assert_eq!(brief.total, 3, "前一天的文章不进入当天简报");
+    assert!(brief.relaxed, "低分补位必须标注放宽");
+    let tech_section = brief
+        .sections
+        .iter()
+        .find(|section| section.category == NewsCategory::Tech)
+        .expect("tech section");
+    assert!(tech_section.relaxed);
+    assert_eq!(tech_section.items.len(), 2);
+    assert!(!tech_section.items[0].relaxed);
+    assert_eq!(tech_section.items[0].article.title, "高分科技");
+    assert!(tech_section.items[1].relaxed);
+    assert_eq!(
+        service.brief(Some("2024-02-30")).expect_err("invalid date"),
+        NewsError::InvalidDate("invalid date (expected YYYY-MM-DD): 2024-02-30".to_string())
+    );
 }

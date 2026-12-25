@@ -236,6 +236,33 @@ export function stageLandmarks(events: SemanticPeriodEvent[]): string[] {
     .map((event) => event.name_zh_cn);
 }
 
+/**
+ * 阶段卡标题：优先用真实锚点事件名；开端章没有锚点事件名时，
+ * 用时期名 + 阶段位置（前期/中期/后期）或年代范围做体面兜底，
+ * 绝不把后端 1-based 的 stage.index 直接暴露成「阶段 N」。
+ */
+export function stageDisplayTitle(
+  stage: SemanticPeriodStage,
+  periodName: string | null | undefined,
+  stages: readonly SemanticPeriodStage[],
+): string {
+  const opening = stage.opening_event_name?.trim();
+  if (opening && !/^阶段\s*\d+$/u.test(opening)) return opening;
+  const name = periodName?.trim();
+  if (name) {
+    if (stages.length <= 1) return `${name} · 全期`;
+    const position = stages.findIndex(
+      (candidate) => candidate.index === stage.index,
+    );
+    const resolved = position >= 0 ? position : 0;
+    if (resolved === 0) return `${name} · 前期`;
+    if (resolved === stages.length - 1) return `${name} · 后期`;
+    return `${name} · 中期`;
+  }
+  const range = rangeText(stage.start_year, stage.end_year);
+  return range === "年代待考" ? "未命名阶段" : range;
+}
+
 /** 章标题的叙事链：本阶段锚点名 → 下一阶段锚点名（末章用本时期最后事件代替）。 */
 export function stageChain(
   stage: SemanticPeriodStage,

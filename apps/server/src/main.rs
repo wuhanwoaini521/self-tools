@@ -334,6 +334,7 @@ async fn main() -> ExitCode {
     // router 需要具体的 NewsService（History 侧同理）：AppCore 保留一份。
     let news = Arc::clone(&core.news_service);
     let news_ingest = Arc::clone(&core.news_ingest);
+    let news_analysis = Arc::clone(&core.news_analysis);
     let settings: Arc<dyn ai_api::SettingsAccess> = Arc::new(ai_api::FileSettingsAccess::new(
         std::path::Path::new(&config.data_dir),
     ));
@@ -386,6 +387,7 @@ async fn main() -> ExitCode {
         geography,
         news,
         news_ingest,
+        news_analysis,
         study_board,
         speaking,
         mining,

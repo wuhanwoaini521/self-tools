@@ -12,7 +12,10 @@ describe("Theme Registry", () => {
     expect(ids).toContain("warm-editorial-dark");
     expect(ids).toContain("nord");
     expect(ids).toContain("catppuccin-macchiato");
-    expect(getTheme("default").name).toBe("Self Tools");
+    expect(ids).toContain("pencil-classic");
+    expect(getTheme("default").name).toBe("Aurora Glass");
+    expect(getTheme("default").dataTheme).toBe("aurora-glass");
+    expect(getTheme("pencil-classic").dataTheme).toBe("pencil");
   });
 
   it("provides preview colors for every theme", () => {

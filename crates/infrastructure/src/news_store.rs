@@ -16,12 +16,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::error::InfrastructureError;
+use devtoolbox_application::news::analysis::NewsAnalysisResult;
 use devtoolbox_core::news::{
-    NewsArticle, NewsCategory, NewsSource, NewsSourceType, SOURCE_STALE_AFTER_DAYS, SourceHealth,
+    NewsAnalysisStatus, NewsArticle, NewsCategory, NewsSort, NewsSource, NewsSourceType,
+    SOURCE_STALE_AFTER_DAYS, SourceHealth,
 };
 
 /// 当前 schema 版本（新增列时递增并补非破坏性迁移）。
-pub const NEWS_SCHEMA_VERSION: u32 = 1;
+pub const NEWS_SCHEMA_VERSION: u32 = 2;
 
 /// 当前 Unix 秒。
 /// 上一版目录里的死源 → 新目录里已实测可用的替代源。
@@ -136,7 +138,8 @@ pub fn news_now() -> i64 {
 /// 新闻文章统一投影（列序与 `article_from_row` 严格对应）。
 const ARTICLE_SELECT: &str =
     "SELECT a.id, a.source_id, s.name, a.guid, a.url, a.title, a.author, a.image_url,
-            a.published_at, a.summary, a.is_read, a.starred
+            a.published_at, a.summary, a.is_read, a.starred,
+            a.score, a.reason, a.one_liner, a.tags, a.analyzed_at, a.analysis_status
      FROM news_articles a JOIN news_sources s ON s.id = a.source_id";
 
 /// LIKE 通配符转义（`%` `_` `\`）。
@@ -162,6 +165,30 @@ fn article_from_row(row: &rusqlite::Row<'_>) -> NewsArticle {
         summary: row.get(9).unwrap_or(None),
         is_read: row.get::<_, i64>(10).unwrap_or_default() != 0,
         starred: row.get::<_, i64>(11).unwrap_or_default() != 0,
+        score: row.get(12).unwrap_or(None),
+        reason: row.get(13).unwrap_or(None),
+        one_liner: row.get(14).unwrap_or(None),
+        tags: row
+            .get::<_, Option<String>>(15)
+            .unwrap_or(None)
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .unwrap_or_default(),
+        analyzed_at: row.get(16).unwrap_or(None),
+        analysis_status: row
+            .get::<_, Option<String>>(17)
+            .unwrap_or(None)
+            .and_then(|raw| NewsAnalysisStatus::from_id(&raw))
+            .unwrap_or_default(),
+    }
+}
+
+/// 列表排序 SQL 片段（与 `application::news::sort` 语义一致）。
+fn article_order_clause(sort: NewsSort) -> &'static str {
+    match sort {
+        NewsSort::Time => "a.published_at IS NULL, a.published_at DESC, a.id DESC",
+        NewsSort::Score => {
+            "(a.score IS NULL), a.score DESC, a.published_at IS NULL, a.published_at DESC, a.id DESC"
+        }
     }
 }
 
@@ -182,6 +209,7 @@ impl NewsRepository {
         let repository = Self { connection };
         repository.ensure_schema()?;
         repository.migrate_health_columns()?;
+        repository.migrate_analysis_columns()?;
         repository.seed_sources()?;
         repository.repair_outdated_seeded_sources()?;
         repository.write_version()?;
@@ -217,6 +245,12 @@ impl NewsRepository {
                     summary TEXT,
                     is_read INTEGER NOT NULL DEFAULT 0,
                     starred INTEGER NOT NULL DEFAULT 0,
+                    score REAL,
+                    reason TEXT,
+                    one_liner TEXT,
+                    tags TEXT NOT NULL DEFAULT '[]',
+                    analyzed_at INTEGER,
+                    analysis_status TEXT NOT NULL DEFAULT 'pending',
                     UNIQUE (source_id, guid)
                 );
                 CREATE INDEX IF NOT EXISTS idx_news_articles_published
@@ -259,6 +293,57 @@ impl NewsRepository {
                 .execute(ddl, [])
                 .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
         }
+        Ok(())
+    }
+
+    /// 老库补 AI 分析列（幂等；新库由 schema 直接建好）。
+    ///
+    /// 用 `PRAGMA table_info` 判断列存在性，逐列 `ALTER TABLE ADD COLUMN`：
+    /// 老库所有已有文章默认 `analysis_status='pending'` / `tags='[]'`，
+    /// 下次增量评分会自动补上，不需要回填脚本。
+    fn migrate_analysis_columns(&self) -> Result<(), InfrastructureError> {
+        let columns: Vec<String> = self
+            .connection
+            .prepare("PRAGMA table_info(news_articles)")
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?
+            .query_map([], |row| row.get(1))
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
+        for (name, ddl) in [
+            ("score", "ALTER TABLE news_articles ADD COLUMN score REAL"),
+            ("reason", "ALTER TABLE news_articles ADD COLUMN reason TEXT"),
+            (
+                "one_liner",
+                "ALTER TABLE news_articles ADD COLUMN one_liner TEXT",
+            ),
+            (
+                "tags",
+                "ALTER TABLE news_articles ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "analyzed_at",
+                "ALTER TABLE news_articles ADD COLUMN analyzed_at INTEGER",
+            ),
+            (
+                "analysis_status",
+                "ALTER TABLE news_articles ADD COLUMN analysis_status TEXT NOT NULL DEFAULT 'pending'",
+            ),
+        ] {
+            if columns.iter().any(|column| column == name) {
+                continue;
+            }
+            self.connection
+                .execute(ddl, [])
+                .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
+        }
+        self.connection
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_news_articles_analysis_status
+                 ON news_articles(analysis_status)",
+                [],
+            )
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
         Ok(())
     }
 
@@ -381,6 +466,14 @@ impl NewsRepository {
                     return Err(InfrastructureError::Sqlite(format!(
                         "news schema version {version} is newer than supported {NEWS_SCHEMA_VERSION}"
                     )));
+                }
+                if version < NEWS_SCHEMA_VERSION {
+                    self.connection
+                        .execute(
+                            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', ?1)",
+                            [NEWS_SCHEMA_VERSION.to_string()],
+                        )
+                        .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
                 }
             }
             None => {
@@ -628,6 +721,194 @@ impl NewsRepository {
             .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
         Self::map_articles(
             statement.query_map(rusqlite::params![source_id, limit], |row| {
+                Ok(article_from_row(row))
+            }),
+        )
+    }
+
+    /// 按排序取最新（`sort=time|score`）。
+    pub fn latest_sorted(
+        &self,
+        limit: i64,
+        sort: NewsSort,
+    ) -> Result<Vec<NewsArticle>, InfrastructureError> {
+        let mut statement = self
+            .connection
+            .prepare(&format!(
+                "{ARTICLE_SELECT}
+                 WHERE {TITLE_DEDUP}
+                 ORDER BY {}
+                 LIMIT ?1",
+                article_order_clause(sort)
+            ))
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
+        Self::map_articles(statement.query_map([limit], |row| Ok(article_from_row(row))))
+    }
+
+    /// 按分类 + 排序取最新。
+    pub fn latest_by_category_sorted(
+        &self,
+        category: NewsCategory,
+        limit: i64,
+        sort: NewsSort,
+    ) -> Result<Vec<NewsArticle>, InfrastructureError> {
+        let mut statement = self
+            .connection
+            .prepare(&format!(
+                "{ARTICLE_SELECT}
+                 WHERE s.category = ?1 AND {TITLE_DEDUP}
+                 ORDER BY {}
+                 LIMIT ?2",
+                article_order_clause(sort)
+            ))
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
+        Self::map_articles(
+            statement.query_map(rusqlite::params![category.id(), limit], |row| {
+                Ok(article_from_row(row))
+            }),
+        )
+    }
+
+    /// 按源 + 排序取最新。
+    pub fn latest_by_source_sorted(
+        &self,
+        source_id: i64,
+        limit: i64,
+        sort: NewsSort,
+    ) -> Result<Vec<NewsArticle>, InfrastructureError> {
+        let mut statement = self
+            .connection
+            .prepare(&format!(
+                "{ARTICLE_SELECT}
+                 WHERE a.source_id = ?1
+                 ORDER BY {}
+                 LIMIT ?2",
+                article_order_clause(sort)
+            ))
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
+        Self::map_articles(
+            statement.query_map(rusqlite::params![source_id, limit], |row| {
+                Ok(article_from_row(row))
+            }),
+        )
+    }
+
+    /// 收藏列表 + 排序。
+    pub fn starred_articles_sorted(
+        &self,
+        limit: i64,
+        sort: NewsSort,
+    ) -> Result<Vec<NewsArticle>, InfrastructureError> {
+        let mut statement = self
+            .connection
+            .prepare(&format!(
+                "{ARTICLE_SELECT}
+                 WHERE a.starred = 1
+                 ORDER BY {}
+                 LIMIT ?1",
+                article_order_clause(sort)
+            ))
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
+        Self::map_articles(statement.query_map([limit], |row| Ok(article_from_row(row))))
+    }
+
+    /// 待 AI 分析的增量文章（只取 `analysis_status='pending'`，跨源标题去重）。
+    pub fn pending_analysis_articles(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<NewsArticle>, InfrastructureError> {
+        let mut statement = self
+            .connection
+            .prepare(&format!(
+                "{ARTICLE_SELECT}
+                 WHERE a.analysis_status = 'pending' AND {TITLE_DEDUP}
+                 ORDER BY a.published_at IS NULL, a.published_at DESC, a.id DESC
+                 LIMIT ?1"
+            ))
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
+        Self::map_articles(statement.query_map([limit], |row| Ok(article_from_row(row))))
+    }
+
+    /// 写入成功分析结果（清空历史的失败残留由后续字段覆盖完成）。
+    pub fn save_article_analysis(
+        &self,
+        article_id: i64,
+        result: &NewsAnalysisResult,
+        analyzed_at: i64,
+    ) -> Result<(), InfrastructureError> {
+        let tags = serde_json::to_string(&result.tags).unwrap_or_else(|_| "[]".to_string());
+        let changed = self
+            .connection
+            .execute(
+                "UPDATE news_articles
+                 SET score = ?1, reason = ?2, one_liner = ?3, tags = ?4,
+                     analyzed_at = ?5, analysis_status = 'analyzed'
+                 WHERE id = ?6",
+                rusqlite::params![
+                    result.score,
+                    result.reason,
+                    result.one_liner,
+                    tags,
+                    analyzed_at,
+                    article_id
+                ],
+            )
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
+        if changed == 0 {
+            return Err(InfrastructureError::Sqlite(format!(
+                "news article {article_id} not found"
+            )));
+        }
+        Ok(())
+    }
+
+    /// 标记分析失败：评分字段存 null / 空数组，状态 failed（不阻塞其它条目）。
+    pub fn mark_article_analysis_failed(
+        &self,
+        article_id: i64,
+        analyzed_at: i64,
+    ) -> Result<(), InfrastructureError> {
+        let changed = self
+            .connection
+            .execute(
+                "UPDATE news_articles
+                 SET score = NULL, reason = NULL, one_liner = NULL, tags = '[]',
+                     analyzed_at = ?1, analysis_status = 'failed'
+                 WHERE id = ?2",
+                rusqlite::params![analyzed_at, article_id],
+            )
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
+        if changed == 0 {
+            return Err(InfrastructureError::Sqlite(format!(
+                "news article {article_id} not found"
+            )));
+        }
+        Ok(())
+    }
+
+    /// 简报候选：日期口径 `COALESCE(published_at, analyzed_at)` 落在 `[start, end)`。
+    ///
+    /// 选择 `published_at` 为主（新闻发生日），缺失时回退 `analyzed_at`
+    /// （分析完成时间，近似入库处理日）；详见 `application::news::brief` 注释。
+    pub fn articles_for_brief(
+        &self,
+        start: i64,
+        end: i64,
+        limit: i64,
+    ) -> Result<Vec<NewsArticle>, InfrastructureError> {
+        let mut statement = self
+            .connection
+            .prepare(&format!(
+                "{ARTICLE_SELECT}
+                 WHERE COALESCE(a.published_at, a.analyzed_at) >= ?1
+                   AND COALESCE(a.published_at, a.analyzed_at) < ?2
+                   AND {TITLE_DEDUP}
+                 ORDER BY COALESCE(a.published_at, a.analyzed_at) DESC, a.id DESC
+                 LIMIT ?3"
+            ))
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
+        Self::map_articles(
+            statement.query_map(rusqlite::params![start, end, limit], |row| {
                 Ok(article_from_row(row))
             }),
         )
@@ -908,6 +1189,138 @@ mod tests {
             NewsRepository::open(&path).is_err(),
             "更新的 schema 必须被拒绝"
         );
+    }
+
+    #[test]
+    fn old_articles_table_migrates_analysis_columns_idempotently() {
+        let directory = tempdir().expect("temp dir");
+        let path = directory.path().join("news.db");
+        {
+            let connection = Connection::open(&path).expect("open legacy");
+            connection
+                .execute_batch(
+                    "CREATE TABLE news_sources (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        name TEXT NOT NULL,
+                        url TEXT NOT NULL UNIQUE,
+                        source_type TEXT NOT NULL DEFAULT 'rss',
+                        category TEXT NOT NULL DEFAULT 'general',
+                        site_url TEXT,
+                        last_updated INTEGER,
+                        last_error TEXT
+                    );
+                    CREATE TABLE news_articles (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        source_id INTEGER NOT NULL REFERENCES news_sources(id) ON DELETE CASCADE,
+                        guid TEXT NOT NULL,
+                        url TEXT NOT NULL DEFAULT '',
+                        title TEXT NOT NULL,
+                        author TEXT,
+                        image_url TEXT,
+                        published_at INTEGER,
+                        summary TEXT,
+                        is_read INTEGER NOT NULL DEFAULT 0,
+                        starred INTEGER NOT NULL DEFAULT 0,
+                        UNIQUE (source_id, guid)
+                    );
+                    CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    INSERT INTO schema_meta (key, value) VALUES ('version', '1');
+                    INSERT INTO schema_meta (key, value) VALUES ('sources_seeded', '1');
+                    INSERT INTO news_sources (name, url, source_type, category)
+                        VALUES ('Legacy', 'https://legacy.example/rss', 'rss', 'tech');",
+                )
+                .expect("seed legacy schema");
+            connection
+                .execute(
+                    "INSERT INTO news_articles (source_id, guid, url, title, published_at)
+                     VALUES (1, 'old', 'https://legacy.example/1', '旧文章', 1700000000)",
+                    [],
+                )
+                .expect("seed old article");
+        }
+        let repository = NewsRepository::open(&path).expect("migrate open");
+        let legacy = repository.latest(10).expect("latest legacy");
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].title, "旧文章");
+        assert_eq!(legacy[0].score, None);
+        assert_eq!(legacy[0].reason, None);
+        assert_eq!(legacy[0].one_liner, None);
+        assert!(legacy[0].tags.is_empty());
+        assert_eq!(legacy[0].analysis_status, NewsAnalysisStatus::Pending);
+        // 二次打开幂等（列已存在不会重复 ALTER 失败）。
+        let repository = NewsRepository::open(&path).expect("reopen idempotent");
+        assert_eq!(repository.latest(10).expect("latest").len(), 1);
+    }
+
+    #[test]
+    fn analysis_fields_sort_and_brief_queries_round_trip() {
+        let (_dir, repository) = open();
+        let source = repository
+            .insert_source("Wire", "https://wire.example/rss", NewsCategory::Tech, None)
+            .expect("insert source");
+        repository
+            .insert_articles(
+                source,
+                &[
+                    entry("a", "Unscored newest", 1_800_000_300),
+                    entry("b", "High score", 1_800_000_100),
+                    entry("c", "Failed older", 1_800_000_200),
+                ],
+            )
+            .expect("insert");
+        let rows = repository.latest(10).expect("latest");
+        let high_id = rows
+            .iter()
+            .find(|article| article.title == "High score")
+            .expect("high")
+            .id;
+        let failed_id = rows
+            .iter()
+            .find(|article| article.title == "Failed older")
+            .expect("failed")
+            .id;
+        repository
+            .save_article_analysis(
+                high_id,
+                &NewsAnalysisResult {
+                    score: 8.5,
+                    reason: "值得关注".into(),
+                    one_liner: "一句话".into(),
+                    tags: vec!["AI".into(), "发布".into()],
+                },
+                1_800_000_500,
+            )
+            .expect("save analysis");
+        repository
+            .mark_article_analysis_failed(failed_id, 1_800_000_600)
+            .expect("mark failed");
+        let saved = repository.article_by_id(high_id).unwrap().unwrap();
+        assert_eq!(saved.score, Some(8.5));
+        assert_eq!(saved.reason.as_deref(), Some("值得关注"));
+        assert_eq!(saved.one_liner.as_deref(), Some("一句话"));
+        assert_eq!(saved.tags, vec!["AI".to_string(), "发布".to_string()]);
+        assert_eq!(saved.analyzed_at, Some(1_800_000_500));
+        assert_eq!(saved.analysis_status, NewsAnalysisStatus::Analyzed);
+
+        let failed = repository.article_by_id(failed_id).unwrap().unwrap();
+        assert_eq!(failed.score, None);
+        assert_eq!(failed.analysis_status, NewsAnalysisStatus::Failed);
+
+        let by_score = repository
+            .latest_sorted(10, NewsSort::Score)
+            .expect("score sorted");
+        assert_eq!(by_score[0].id, high_id, "已评分最高排在首位");
+        assert_eq!(by_score[1].title, "Unscored newest", "未评分按时间排后");
+        assert_eq!(by_score[2].id, failed_id);
+
+        let pending = repository.pending_analysis_articles(10).expect("pending");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].title, "Unscored newest");
+
+        let brief = repository
+            .articles_for_brief(1_800_000_000, 1_800_086_400, 100)
+            .expect("brief candidates");
+        assert_eq!(brief.len(), 3);
     }
 
     #[test]

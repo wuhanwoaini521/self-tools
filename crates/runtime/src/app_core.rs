@@ -74,6 +74,8 @@ pub struct AppCore {
     pub job_events: Arc<crate::job_events::AiJobEvents>,
     /// 具体类型（server 的 router 需要；与 `news` 端口指向同一实例）。
     pub news_service: Arc<NewsService>,
+    /// AI 评分服务（手动 `POST /api/v1/news/analyze` 与 ingest 后异步触发共用）。
+    pub news_analysis: Arc<devtoolbox_application::news::NewsAnalysisService>,
     pub news: Arc<dyn NewsPort>,
     pub rss_service: Arc<devtoolbox_application::rss::RssService>,
     pub rss_ingest: Arc<dyn devtoolbox_application::rss::RssIngestPort>,
@@ -196,19 +198,35 @@ impl AppCore {
             geography_service,
         ));
 
-        // News：只开一次库，读写共用同一个 NewsService（desktop 的既有做法）。
+        // News：只开一次库，读写/评分/抓取共用同一个端口与 NewsService。
         let news_store = Arc::new(Mutex::new(
             NewsRepository::open(config_dir.join("news.db")).map_err(|error| error.to_string())?,
         ));
-        let news_service = Arc::new(NewsService::new(Arc::new(NewsRepositoryAdapter::new(
-            Arc::clone(&news_store),
-        ))));
+        let news_repository: Arc<dyn devtoolbox_application::news::NewsRepositoryPort> =
+            Arc::new(NewsRepositoryAdapter::new(Arc::clone(&news_store)));
+        let news_service = Arc::new(NewsService::new(Arc::clone(&news_repository)));
         let news: Arc<dyn NewsPort> = Arc::clone(&news_service) as Arc<dyn NewsPort>;
-        let news_ingest: Arc<dyn NewsIngestPort> =
-            Arc::new(devtoolbox_application::news::NewsIngestService::new(
+        let news_rubrics =
+            devtoolbox_application::news::NewsRubricStore::new(config_dir.join("news/rubrics"));
+        if let Err(error) = news_rubrics.ensure_defaults() {
+            eprintln!("[news] rubric defaults unavailable: {error}");
+        }
+        let news_analysis = Arc::new(devtoolbox_application::news::NewsAnalysisService::new(
+            Arc::clone(&news_repository),
+            Arc::new(crate::news_analysis::NewsLlmAdapter::new(
+                client.clone(),
+                Arc::clone(&settings_loader),
+            )),
+            news_rubrics,
+            devtoolbox_application::news::NewsAnalysisConfig::from_env(),
+        ));
+        let news_ingest: Arc<dyn NewsIngestPort> = Arc::new(
+            devtoolbox_application::news::NewsIngestService::new(
                 Arc::clone(&news_service),
                 crate::composition::FeedFetcherAdapter::new(client.clone()),
-            ));
+            )
+            .with_analysis(Arc::clone(&news_analysis)),
+        );
         let rss_service = Arc::new(devtoolbox_application::rss::RssService::new(Arc::clone(
             &rss_repository,
         )));
@@ -380,6 +398,7 @@ impl AppCore {
             ai_runs,
             job_events,
             news_service,
+            news_analysis,
             news,
             rss_service,
             rss_ingest,

@@ -14,7 +14,14 @@ import {
   WarningCircle,
   X,
 } from "@phosphor-icons/react";
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import type { AppContextPayload } from "../ai/aiTypes";
 import { errorMessage } from "../../utils";
 import { historyClient } from "./historyClient";
@@ -23,7 +30,25 @@ import { learningClient } from "../learning/learningClient";
 import { SaveToCollection } from "../learning/SaveToCollection";
 import { EnrichmentPanel } from "./EnrichmentPanel";
 import { HistoryLineage } from "./HistoryLineage";
+import { HistoryRiver } from "./HistoryRiver";
+import { HistoryStar } from "./HistoryStar";
+import { LINEAGE_LOAD_CONCURRENCY, mapWithConcurrency } from "./lineageLoad";
 import { parseEvidenceNote } from "./evidenceText";
+import {
+  HISTORY_VIEWS,
+  parseHistoryHash,
+  persistPeriod,
+  persistStarIntroSeen,
+  persistView,
+  resolveInitialHistoryState,
+  resolveSelectedPeriodId,
+  type HistoryView,
+} from "./historyViewState";
+import {
+  formatYearRange,
+  normalizeRelationDirection,
+  relationTier,
+} from "./river";
 import { storyTypeLabel } from "./periodDetailHelpers";
 import type {
   SemanticEventDetail,
@@ -98,18 +123,27 @@ function normalizeWorkDetail(
   };
 }
 
-function yearText(value: number | null | undefined): string {
-  if (value === null || value === undefined) return "年代待考";
-  return value < 0 ? `前${Math.abs(value)}` : `${value}`;
-}
 function rangeText(
   start: number | null | undefined,
   end: number | null | undefined,
+  approximate = false,
 ): string {
-  if (start === null || start === undefined) return "年代待考";
-  if (end === null || end === undefined || start === end)
-    return yearText(start);
-  return `${yearText(start)} — ${yearText(end)}`;
+  return formatYearRange(start, end, approximate);
+}
+function clipText(text: string | null | undefined, limit: number): string {
+  const normalized = (text ?? "").replace(/\s+/g, " ").trim();
+  if (!normalized) return "";
+  const chars = Array.from(normalized);
+  return chars.length <= limit
+    ? normalized
+    : `${chars.slice(0, limit).join("")}…`;
+}
+const GENERIC_TRANSITION_TEXT = "时间线中的下一个节点";
+function meaningfulTransitionText(text: string | null | undefined): string {
+  const normalized = (text ?? "").replace(/\s+/g, " ").trim();
+  if (!normalized) return "";
+  const core = normalized.replace(/[。.!！]+$/u, "");
+  return core === GENERIC_TRANSITION_TEXT ? "" : normalized;
 }
 function kindLabel(kind: SemanticSearchHit["kind"]): string {
   return { person: "人物", story: "Story", event: "事件", work: "作品" }[kind];
@@ -158,10 +192,30 @@ export function HistoryPage({
 }) {
   const [home, setHome] = useState<SemanticHome>(EMPTY_HOME);
   const [homeLoaded, setHomeLoaded] = useState(false);
+  const initialHistoryRef = useRef<{
+    view: HistoryView;
+    periodId: string;
+    starIntroPending: boolean;
+  } | null>(null);
+  if (!initialHistoryRef.current) {
+    initialHistoryRef.current = resolveInitialHistoryState(
+      typeof window !== "undefined" ? window.location.hash : "",
+    );
+  }
+  useEffect(() => {
+    if (initialHistoryRef.current?.starIntroPending) {
+      persistStarIntroSeen();
+    }
+  }, []);
   const [periodDetail, setPeriodDetail] = useState<SemanticPeriodDetail | null>(
     null,
   );
-  const [selectedPeriodId, setSelectedPeriodId] = useState("");
+  const [selectedPeriodId, setSelectedPeriodId] = useState(
+    () => initialHistoryRef.current?.periodId ?? "",
+  );
+  const [view, setView] = useState<HistoryView>(
+    () => initialHistoryRef.current?.view ?? "river",
+  );
   const [periodCache, setPeriodCache] = useState<
     Record<string, SemanticPeriodDetail>
   >({});
@@ -177,6 +231,19 @@ export function HistoryPage({
   const [query, setQuery] = useState("");
   const [searchGroups, setSearchGroups] = useState<SemanticSearchGroup[]>([]);
   const [searching, setSearching] = useState(false);
+  const periodIdsRef = useRef<Set<string>>(new Set());
+  const selectedPeriodIdRef = useRef(selectedPeriodId);
+  const starPeriodRequestsRef = useRef<Set<string>>(new Set());
+  const [starPeriodErrors, setStarPeriodErrors] = useState<Record<string, string>>(
+    {},
+  );
+
+  useEffect(() => {
+    periodIdsRef.current = new Set(home.periods.map((period) => period.id));
+  }, [home.periods]);
+  useEffect(() => {
+    selectedPeriodIdRef.current = selectedPeriodId;
+  }, [selectedPeriodId]);
 
   const loadHome = useCallback(async () => {
     setLoading(true);
@@ -209,6 +276,50 @@ export function HistoryPage({
     },
     [setNotice],
   );
+  const ensureStarPeriod = useCallback(
+    (periodId: string) => {
+      if (
+        !periodId ||
+        periodCache[periodId] ||
+        starPeriodRequestsRef.current.has(periodId)
+      ) {
+        return;
+      }
+      starPeriodRequestsRef.current.add(periodId);
+      setStarPeriodErrors((current) => {
+        if (!(periodId in current)) return current;
+        const next = { ...current };
+        delete next[periodId];
+        return next;
+      });
+      void historyClient
+        .periodDetail(periodId)
+        .then((raw) => {
+          const detail = normalizePeriodDetail(raw);
+          if (!detail?.period?.id) {
+            setStarPeriodErrors((current) => ({
+              ...current,
+              [periodId]: "未找到该朝代的星图数据。",
+            }));
+            return;
+          }
+          setPeriodCache((current) =>
+            current[detail.period.id]
+              ? current
+              : { ...current, [detail.period.id]: detail },
+          );
+        })
+        .catch((cause) => {
+          const message = errorMessage(cause);
+          setStarPeriodErrors((current) => ({ ...current, [periodId]: message }));
+          setNotice(message);
+        })
+        .finally(() => {
+          starPeriodRequestsRef.current.delete(periodId);
+        });
+    },
+    [periodCache, setNotice],
+  );
   const loadStory = useCallback(
     async (storyId: string) => {
       try {
@@ -240,6 +351,15 @@ export function HistoryPage({
         const event = await historyClient.eventDetail(eventId);
         if (event) {
           setDrawer({ kind: "event", data: event });
+          const eventPeriodId = event.event.period_id;
+          if (
+            eventPeriodId &&
+            periodIdsRef.current.has(eventPeriodId) &&
+            selectedPeriodIdRef.current !== eventPeriodId
+          ) {
+            setSelectedPeriodId(eventPeriodId);
+            setOpenStageIndex(null);
+          }
           void learningClient.recordEvent({
             module: "history",
             entity_type: "event",
@@ -334,14 +454,60 @@ export function HistoryPage({
   }, [active, homeLoaded, loadHome]);
   const periods = home.periods;
   const homeStories = home.stories;
+  const effectivePeriodId = periods.length
+    ? resolveSelectedPeriodId(periods, selectedPeriodId)
+    : selectedPeriodId;
   const selectedPeriod =
-    periods.find((period) => period.id === selectedPeriodId) ??
+    periods.find((period) => period.id === effectivePeriodId) ??
     periods[0] ??
     null;
+  const selectedDetail = selectedPeriod
+    ? periodDetail?.period?.id === selectedPeriod.id
+      ? periodDetail
+      : (periodCache[selectedPeriod.id] ?? null)
+    : null;
   const stories =
     selectedPeriod && periodDetail?.period?.id === selectedPeriod.id
       ? periodDetail.stories
       : homeStories.filter((story) => story.period_id === selectedPeriod?.id);
+  useEffect(() => {
+    if (!periods.length) return;
+    if (effectivePeriodId && effectivePeriodId !== selectedPeriodId) {
+      setSelectedPeriodId(effectivePeriodId);
+    }
+  }, [periods, effectivePeriodId, selectedPeriodId]);
+  useEffect(() => {
+    if (!selectedPeriodId || !periods.length) return;
+    if (periods.some((period) => period.id === selectedPeriodId)) {
+      persistPeriod(selectedPeriodId);
+    }
+  }, [selectedPeriodId, periods]);
+  useEffect(() => {
+    const applyHistoryHash = () => {
+      const parsed = parseHistoryHash(window.location.hash);
+      if (parsed.view) setView(parsed.view);
+      if (parsed.period) setSelectedPeriodId(parsed.period);
+    };
+    window.addEventListener("hashchange", applyHistoryHash);
+    return () => window.removeEventListener("hashchange", applyHistoryHash);
+  }, []);
+  const changeView = useCallback((next: HistoryView) => {
+    setView(next);
+    persistView(next);
+    setDrawer(null);
+  }, []);
+  const eventYears = useMemo(() => {
+    const map: Record<string, number | null | undefined> = {};
+    for (const detail of Object.values(periodCache)) {
+      for (const event of detail.events) map[event.id] = event.start_year;
+    }
+    if (periodDetail) {
+      for (const event of periodDetail.events) {
+        map[event.id] = event.start_year;
+      }
+    }
+    return map;
+  }, [periodCache, periodDetail]);
   useEffect(() => {
     if (selectedPeriod) void loadPeriod(selectedPeriod.id);
   }, [selectedPeriod?.id, loadPeriod]);
@@ -494,30 +660,42 @@ export function HistoryPage({
       setOpenStageIndex(null);
       return;
     }
+    const missing = periods.filter((period) => !periodCache[period.id]);
+    // 先展开骨架/占位，保持朝代顺序稳定；各朝代返回后逐个写入缓存渐进渲染。
+    setLineageOpen(true);
+    if (!missing.length) return;
     setLineageLoading(true);
+    let firstError = "";
     try {
-      const missing = periods.filter((period) => !periodCache[period.id]);
-      const loaded = await Promise.all(
-        missing.map(async (period) => {
-          const detail = normalizePeriodDetail(
-            await historyClient.periodDetail(period.id),
-          );
-          return detail;
-        }),
+      await mapWithConcurrency(
+        missing,
+        LINEAGE_LOAD_CONCURRENCY,
+        async (period) => {
+          try {
+            return {
+              periodId: period.id,
+              detail: normalizePeriodDetail(
+                await historyClient.periodDetail(period.id),
+              ),
+            };
+          } catch (cause) {
+            if (!firstError) firstError = errorMessage(cause);
+            return { periodId: period.id, detail: null };
+          }
+        },
+        (result) => {
+          if (!result.detail) return;
+          const key = result.detail.period?.id ?? result.periodId;
+          setPeriodCache((current) => ({
+            ...current,
+            [key]: result.detail as SemanticPeriodDetail,
+          }));
+        },
       );
-      setPeriodCache((current) => {
-        const next = { ...current };
-        for (const detail of loaded) {
-          if (detail?.period?.id) next[detail.period.id] = detail;
-        }
-        return next;
-      });
-      setLineageOpen(true);
-    } catch (cause) {
-      setNotice(errorMessage(cause));
     } finally {
       setLineageLoading(false);
     }
+    if (firstError) setNotice(firstError);
   }, [lineageOpen, periods, periodCache, setNotice]);
 
   const geographyReturnAction = onReturnToGeography ? (
@@ -635,61 +813,113 @@ export function HistoryPage({
         />
       ) : (
         <>
-          {selectedPeriod ? (
-            <HistoryLineage
+          <nav className="history-viewbar" aria-label="历史视图切换">
+            <div
+              className="history-view-switcher"
+              role="group"
+              aria-label="选择历史视图"
+            >
+              {HISTORY_VIEWS.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={view === item.id ? "is-active" : ""}
+                  aria-pressed={view === item.id}
+                  onClick={() => changeView(item.id)}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          </nav>
+          {view === "river" ? (
+            <HistoryRiver
               periods={periods}
-              selectedId={selectedPeriod.id}
-              openStageIndex={openStageIndex}
-              lineageOpen={lineageOpen}
-              lineageLoading={lineageLoading}
-              details={periodCache}
+              stories={homeStories}
+              selectedPeriodId={selectedPeriod?.id ?? ""}
+              selectedDetail={selectedDetail}
               onSelectPeriod={(id) => {
                 setSelectedPeriodId(id);
                 setOpenStageIndex(null);
                 setDrawer(null);
               }}
-              onSelectStage={(periodId, stageIndex) => {
-                setSelectedPeriodId(periodId);
-                setOpenStageIndex((current) =>
-                  current === stageIndex && selectedPeriodId === periodId
-                    ? null
-                    : stageIndex,
-                );
-              }}
               onOpenEvent={(id) => void loadEvent(id)}
-              onToggleLineage={() => void expandLineage()}
-              onOpenPerson={(id) => void loadPerson(id)}
+              onOpenStory={(id) => void loadStory(id)}
+            />
+          ) : view === "star" ? (
+            <HistoryStar
+              periods={periods}
+              details={periodCache}
+              periodErrors={starPeriodErrors}
+              onEnsurePeriod={ensureStarPeriod}
+              onOpenEvent={(id) => void loadEvent(id)}
+              onOpenRiverPeriod={(id) => {
+                setSelectedPeriodId(id);
+                setOpenStageIndex(null);
+                persistPeriod(id);
+                changeView("river");
+              }}
             />
           ) : (
-            <div className="history-v2-state">没有可展示的历史时期。</div>
+            <>
+              {selectedPeriod ? (
+                <HistoryLineage
+                  periods={periods}
+                  selectedId={selectedPeriod.id}
+                  openStageIndex={openStageIndex}
+                  lineageOpen={lineageOpen}
+                  lineageLoading={lineageLoading}
+                  details={periodCache}
+                  onSelectPeriod={(id) => {
+                    setSelectedPeriodId(id);
+                    setOpenStageIndex(null);
+                    setDrawer(null);
+                  }}
+                  onSelectStage={(periodId, stageIndex) => {
+                    setSelectedPeriodId(periodId);
+                    setOpenStageIndex((current) =>
+                      current === stageIndex && selectedPeriodId === periodId
+                        ? null
+                        : stageIndex,
+                    );
+                  }}
+                  onOpenEvent={(id) => void loadEvent(id)}
+                  onToggleLineage={() => void expandLineage()}
+                  onOpenPerson={(id) => void loadPerson(id)}
+                />
+              ) : (
+                <div className="history-v2-state">没有可展示的历史时期。</div>
+              )}
+              {stories.some((story) => story.usable !== false) ? (
+                <section className="history-v2-stories">
+                  <div className="history-v2-section-label">
+                    <span className="history-v2-section-title">精选典故</span>
+                    <small>
+                      {stories.filter((story) => story.usable !== false).length} 条可阅读
+                    </small>
+                  </div>
+                  <div className="history-v2-story-list">
+                    {stories
+                      .filter((story) => story.usable !== false)
+                      .map((story, index) => (
+                        <StoryCard
+                          key={story.id}
+                          story={story}
+                          index={index}
+                          onOpen={() => void loadStory(story.id)}
+                        />
+                      ))}
+                  </div>
+                </section>
+              ) : null}
+            </>
           )}
-          {stories.some((story) => story.usable !== false) ? (
-            <section className="history-v2-stories">
-              <div className="history-v2-section-label">
-                <span className="history-v2-section-title">精选典故</span>
-                <small>
-                  {stories.filter((story) => story.usable !== false).length} 条可阅读
-                </small>
-              </div>
-              <div className="history-v2-story-list">
-                {stories
-                  .filter((story) => story.usable !== false)
-                  .map((story, index) => (
-                    <StoryCard
-                      key={story.id}
-                      story={story}
-                      index={index}
-                      onOpen={() => void loadStory(story.id)}
-                    />
-                  ))}
-              </div>
-            </section>
-          ) : null}
           {drawer ? (
             <DetailDrawer
               drawer={drawer}
               loading={drawerLoading}
               story={null}
+              eventYears={eventYears}
               onClose={() => setDrawer(null)}
               onOpenPerson={(id) => void loadPerson(id)}
               onOpenEvent={(id) => void loadEvent(id)}
@@ -789,6 +1019,88 @@ function StoryReader({
       (place) => place.place_name || place.place_name_raw || place.event_id,
     ),
   );
+  const steps = story.events;
+  const stepCount = steps.length;
+  const [currentStep, setCurrentStep] = useState(0);
+  const flowRefs = useRef<Record<string, HTMLLIElement | null>>({});
+  const stepMountedRef = useRef(false);
+  const storyId = story.story.id;
+  const safeStep = stepCount
+    ? Math.min(Math.max(currentStep, 0), stepCount - 1)
+    : 0;
+  const currentStepEvent = steps[safeStep] ?? null;
+  const currentTransition = meaningfulTransitionText(
+    currentStepEvent?.transition_text_zh_cn,
+  );
+  const storyEventYears = useMemo(() => {
+    const map: Record<string, number | null | undefined> = {};
+    for (const event of story.events) map[event.event_id] = event.start_year;
+    return map;
+  }, [story]);
+
+  useEffect(() => {
+    setCurrentStep(0);
+    stepMountedRef.current = false;
+  }, [storyId]);
+
+  useEffect(() => {
+    if (!stepMountedRef.current) {
+      stepMountedRef.current = true;
+      return;
+    }
+    if (!stepCount) return;
+    const current = steps[safeStep];
+    if (!current) return;
+    const node = flowRefs.current[current.event_id];
+    if (!node) return;
+    const reduce =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    node.scrollIntoView({
+      behavior: reduce ? "auto" : "smooth",
+      block: "center",
+    });
+  }, [safeStep, stepCount, steps]);
+
+  useEffect(() => {
+    if (!stepCount || drawer) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey)
+        return;
+      const target = event.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          target.isContentEditable
+        ) {
+          return;
+        }
+      }
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        setCurrentStep((value) =>
+          Math.max(0, Math.min(stepCount - 1, value) - 1),
+        );
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        setCurrentStep((value) =>
+          Math.min(stepCount - 1, Math.max(0, value) + 1),
+        );
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [stepCount, drawer]);
+
+  const goStep = (target: number) => {
+    if (!stepCount) return;
+    setCurrentStep(Math.max(0, Math.min(stepCount - 1, target)));
+  };
+
   return (
     <div className="history-v2-reader">
       <button type="button" className="history-v2-back" onClick={onBack}>
@@ -817,57 +1129,129 @@ function StoryReader({
       ) : null}
       <div className="history-v2-reader-layout">
         <main>
+          {stepCount && currentStepEvent ? (
+            <section className="history-v2-walk" aria-label="故事支流走读">
+              <div className="history-v2-walk-head">
+                <div className="history-v2-walk-heading">
+                  <span className="history-v2-kicker">
+                    故事支流走读 · 第 {safeStep + 1} / 共 {stepCount} 步
+                  </span>
+                  <strong>{currentStepEvent.name_zh_cn}</strong>
+                  <small>
+                    {rangeText(
+                      currentStepEvent.start_year,
+                      currentStepEvent.end_year,
+                    )}
+                  </small>
+                </div>
+                <div className="history-v2-walk-nav">
+                  <button
+                    type="button"
+                    onClick={() => goStep(safeStep - 1)}
+                    disabled={safeStep <= 0}
+                    aria-label="上一步"
+                  >
+                    ← 上一步
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => goStep(safeStep + 1)}
+                    disabled={safeStep >= stepCount - 1}
+                    aria-label="下一步"
+                  >
+                    下一步 →
+                  </button>
+                </div>
+              </div>
+              <p className="history-v2-walk-summary">
+                {currentStepEvent.summary_zh_cn ||
+                  currentStepEvent.result_zh_cn ||
+                  "事件叙述正在整理中。"}
+              </p>
+              {currentTransition ? (
+                <p className="history-v2-walk-transition">
+                  下一步线索：{currentTransition}
+                </p>
+              ) : null}
+              <div
+                className="history-v2-walk-dots"
+                role="group"
+                aria-label="走读进度"
+              >
+                {steps.map((event, index) => (
+                  <button
+                    key={event.event_id}
+                    type="button"
+                    className={`history-v2-walk-dot${index === safeStep ? " is-current" : index < safeStep ? " is-done" : ""}`}
+                    onClick={() => goStep(index)}
+                    aria-label={`第 ${index + 1} 步：${event.name_zh_cn}`}
+                    aria-current={index === safeStep ? "step" : undefined}
+                    title={`第 ${index + 1} 步 · ${event.name_zh_cn}`}
+                  />
+                ))}
+              </div>
+              <small className="history-v2-walk-hint">
+                也可以用键盘 ← / → 上一步、下一步
+              </small>
+            </section>
+          ) : null}
           <div className="history-v2-section-label">
             <span>事件脉络</span>
             <small>{story.events.length} 个事件</small>
           </div>
           <ol className="history-v2-flow">
-            {story.events.map((event, index) => (
-              <li
-                key={event.event_id}
-                className={
-                  event.event_id ===
-                  (drawer?.kind === "event" ? drawer.data.event.id : "")
-                    ? "is-active"
-                    : ""
-                }
-              >
-                <div className="history-v2-flow-marker">
-                  <span>
-                    {String(event.sequence ?? index + 1).padStart(2, "0")}
-                  </span>
-                  <i />
-                </div>
-                <div
-                  role="button"
-                  tabIndex={0}
-                  className="history-v2-flow-event"
-                  onClick={() => onOpenEvent(event.event_id)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      onOpenEvent(event.event_id);
-                    }
+            {story.events.map((event, index) => {
+              const transitionText = meaningfulTransitionText(
+                event.transition_text_zh_cn,
+              );
+              return (
+                <li
+                  key={event.event_id}
+                  ref={(node) => {
+                    flowRefs.current[event.event_id] = node;
                   }}
+                  className={index === safeStep ? "is-active" : ""}
+                  aria-current={index === safeStep ? "step" : undefined}
                 >
-                  <div className="history-v2-flow-date">
-                    {rangeText(event.start_year, event.end_year)}
+                  <div className="history-v2-flow-marker">
+                    <span>
+                      {String(event.sequence ?? index + 1).padStart(2, "0")}
+                    </span>
+                    <i />
                   </div>
-                  <h3>
-                    <span>{event.name_zh_cn}</span>
-                    <CaretRight size={16} />
-                  </h3>
-                  <p>
-                    {event.summary_zh_cn ||
-                      event.result_zh_cn ||
-                      "事件叙述正在整理中。"}
-                  </p>
-                  <small>
-                    {event.transition_text_zh_cn || "时间线中的下一个节点"}
-                  </small>
-                </div>
-              </li>
-            ))}
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    className="history-v2-flow-event"
+                    onClick={() => {
+                      goStep(index);
+                      onOpenEvent(event.event_id);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        goStep(index);
+                        onOpenEvent(event.event_id);
+                      }
+                    }}
+                  >
+                    <div className="history-v2-flow-date">
+                      {rangeText(event.start_year, event.end_year)}
+                    </div>
+                    <h3>
+                      <span>{event.name_zh_cn}</span>
+                      <CaretRight size={16} />
+                    </h3>
+                    <p>
+                      {event.summary_zh_cn ||
+                        event.result_zh_cn ||
+                        "事件叙述正在整理中。"}
+                    </p>
+                    {transitionText ? <small>{transitionText}</small> : null}
+                  </div>
+                </li>
+              );
+            })}
           </ol>
         </main>
         <aside className="history-v2-story-aside">
@@ -932,6 +1316,7 @@ function StoryReader({
           drawer={drawer}
           loading={drawerLoading}
           story={story}
+          eventYears={storyEventYears}
           onClose={onCloseDrawer}
           onOpenPerson={onOpenPerson}
           onOpenEvent={onOpenEvent}
@@ -966,6 +1351,7 @@ function DetailDrawer({
   drawer,
   loading,
   story,
+  eventYears,
   onClose,
   onOpenPerson,
   onOpenEvent,
@@ -977,6 +1363,7 @@ function DetailDrawer({
   drawer: Exclude<DrawerState, null>;
   loading: boolean;
   story: SemanticStoryDetail | null;
+  eventYears?: Readonly<Record<string, number | null | undefined>>;
   onClose: () => void;
   onOpenPerson: (id: string) => void;
   onOpenEvent: (id: string) => void;
@@ -1001,16 +1388,16 @@ function DetailDrawer({
         <div>
           <span className="history-v2-kicker">
             {drawer.kind === "event"
-              ? "EVENT DETAIL"
+              ? "事件"
               : drawer.kind === "person"
-                ? "PERSON DETAIL"
+                ? "人物"
                 : drawer.kind === "place"
-                  ? "PLACE DETAIL"
+                  ? "地点"
                   : drawer.kind === "work"
-                    ? "WORK DETAIL"
-                    : "HISTORICAL TEXT"}
+                    ? "作品"
+                    : "史料"}
           </span>
-          <strong>{title}</strong>
+          {drawer.kind === "event" ? null : <strong>{title}</strong>}
         </div>
         <button type="button" onClick={onClose} aria-label="关闭详情">
           <X size={18} />
@@ -1024,6 +1411,7 @@ function DetailDrawer({
       ) : drawer.kind === "event" ? (
         <EventPanel
           data={drawer.data}
+          eventYears={eventYears}
           onOpenPerson={onOpenPerson}
           onOpenEvent={onOpenEvent}
           onOpenPlace={onOpenPlace}
@@ -1152,6 +1540,7 @@ function WorkPanel({
 
 function EventPanel({
   data,
+  eventYears,
   onOpenPerson,
   onOpenEvent,
   onOpenPlace,
@@ -1159,6 +1548,7 @@ function EventPanel({
   onNavigateToGeographyPlace,
 }: {
   data: SemanticEventDetail;
+  eventYears?: Readonly<Record<string, number | null | undefined>>;
   onOpenPerson: (id: string) => void;
   onOpenEvent: (id: string) => void;
   onOpenPlace: (place: SemanticEventPlace, eventName: string) => void;
@@ -1166,9 +1556,15 @@ function EventPanel({
   onNavigateToGeographyPlace: (historyPlaceId: string) => void;
 }) {
   const event = data.event;
-  const related = buildRelatedEvents(event.id, data.relations);
+  const relationYears = {
+    ...(eventYears ?? {}),
+    [event.id]: event.start_year,
+  };
+  const related = buildRelatedEvents(event.id, data.relations, relationYears);
+  const beforeEvents = related.filter((item) => item.direction === "before");
+  const afterEvents = related.filter((item) => item.direction === "after");
+  const relatedEvents = related.filter((item) => item.direction === "related");
   const narrative: [string, string | null | undefined][] = [
-    ["背景", event.background_zh_cn],
     ["过程", event.process_zh_cn],
     ["结果", event.result_zh_cn],
     ["影响", event.impact_zh_cn],
@@ -1186,6 +1582,21 @@ function EventPanel({
         entityId={event.id}
         title={event.name_zh_cn}
       />
+      <details className="history-v2-basis-details">
+        <summary>年代与依据</summary>
+        <div>
+          <p>
+            <strong>年代：</strong>
+            {rangeText(event.start_year, event.end_year)}
+          </p>
+          {event.background_zh_cn ? (
+            <p>
+              <strong>背景：</strong>
+              {event.background_zh_cn}
+            </p>
+          ) : null}
+        </div>
+      </details>
       {narrative.some(([, text]) => text) ? (
         <DrawerSection title="事件始末" icon={<Clock size={16} />}>
           <div className="history-v2-narrative">
@@ -1200,7 +1611,6 @@ function EventPanel({
           </div>
         </DrawerSection>
       ) : null}
-      <EnrichmentPanel eventId={event.id} />
       {data.people.length ? (
         <DrawerSection title="参与人物" icon={<UsersThree size={16} />}>
           <div className="history-v2-entity-list">
@@ -1260,24 +1670,84 @@ function EventPanel({
         </DrawerSection>
       ) : null}
       {related.length ? (
-        <DrawerSection title="前置与后续事件" icon={<ArrowRight size={16} />}>
-          <div className="history-v2-entity-list">
-            {related.map((item) => (
-              <button
-                type="button"
+        <DrawerSection title="前后发生了什么事" icon={<ArrowRight size={16} />}>
+          <ol className="history-v2-relation-chain" aria-label="事件关系脉络链">
+            {beforeEvents.map((item) => (
+              <li
                 key={item.other_id}
-                onClick={() => onOpenEvent(item.other_id)}
+                className="history-v2-relation-node is-before"
               >
-                <span>{item.other_name || "关联事件"}</span>
-                <small>
-                  {item.tag}
-                  {item.description ? ` · ${item.description}` : ""}
-                </small>
-              </button>
+                <span className="history-v2-relation-dot" aria-hidden="true" />
+                <button
+                  type="button"
+                  className="history-v2-relation-card"
+                  onClick={() => onOpenEvent(item.other_id)}
+                >
+                  <small>{item.tag}</small>
+                  <span>{item.other_name || "关联事件"}</span>
+                  {item.description ? (
+                    <em title={item.description}>
+                      {clipText(item.description, 44)}
+                    </em>
+                  ) : null}
+                </button>
+              </li>
             ))}
-          </div>
+            <li
+              className="history-v2-relation-node is-current"
+              aria-current="true"
+            >
+              <span className="history-v2-relation-dot" aria-hidden="true" />
+              <div className="history-v2-relation-current">
+                <small>{rangeText(event.start_year, event.end_year)}</small>
+                <strong>{event.name_zh_cn}</strong>
+              </div>
+            </li>
+            {afterEvents.map((item) => (
+              <li
+                key={item.other_id}
+                className="history-v2-relation-node is-after"
+              >
+                <span className="history-v2-relation-dot" aria-hidden="true" />
+                <button
+                  type="button"
+                  className="history-v2-relation-card"
+                  onClick={() => onOpenEvent(item.other_id)}
+                >
+                  <small>{item.tag}</small>
+                  <span>{item.other_name || "关联事件"}</span>
+                  {item.description ? (
+                    <em title={item.description}>
+                      {clipText(item.description, 44)}
+                    </em>
+                  ) : null}
+                </button>
+              </li>
+            ))}
+          </ol>
+          {relatedEvents.length ? (
+            <div className="history-v2-relation-related">
+              <span className="history-v2-relation-related-label">相关事件</span>
+              {relatedEvents.map((item) => (
+                <button
+                  type="button"
+                  key={item.other_id}
+                  onClick={() => onOpenEvent(item.other_id)}
+                >
+                  <span>{item.other_name || "关联事件"}</span>
+                  <small>
+                    {item.tag}
+                    {item.description
+                      ? ` · ${clipText(item.description, 36)}`
+                      : ""}
+                  </small>
+                </button>
+              ))}
+            </div>
+          ) : null}
         </DrawerSection>
       ) : null}
+      <EnrichmentPanel eventId={event.id} />
       {data.evidences.length ? (
         <DrawerSection title="史料证据" icon={<Scroll size={16} />}>
           <div className="history-v2-evidence-list">
@@ -1313,15 +1783,38 @@ function EventPanel({
     </div>
   );
 }
+type RelatedEventDirection = "before" | "after" | "related";
+
+const KNOWN_RELATION_TYPES = new Set([
+  "leads_to",
+  "causes",
+  "contributes_to",
+  "precedes",
+  "follows",
+  "part_of",
+]);
+
+const RELATION_TIER_RANK: Record<string, number> = {
+  caused: 0,
+  helped: 1,
+  before: 2,
+  belongs: 3,
+};
+
 function buildRelatedEvents(
   eventId: string,
   relations: SemanticEventRelation[],
+  eventYears?: Readonly<Record<string, number | null | undefined>>,
 ): {
   other_id: string;
   other_name: string | null;
   tag: string;
   description: string;
+  direction: RelatedEventDirection;
 }[] {
+  const years: Record<string, number | null | undefined> = {
+    ...(eventYears ?? {}),
+  };
   const rows = new Map<
     string,
     {
@@ -1329,79 +1822,89 @@ function buildRelatedEvents(
       other_name: string | null;
       tag: string;
       description: string;
-      causal: boolean;
+      direction: RelatedEventDirection;
+      tierRank: number;
+      confidence: number;
+      otherYear: number | null;
+      order: number;
     }
   >();
-  for (const relation of relations) {
+  relations.forEach((relation, index) => {
     const isSource = relation.source_event_id === eventId;
-    if (!isSource && relation.target_event_id !== eventId) continue;
+    if (!isSource && relation.target_event_id !== eventId) return;
     const other_id = isSource
       ? relation.target_event_id
       : relation.source_event_id;
+    if (!other_id || other_id === eventId) return;
     const other_name =
       (isSource ? relation.target_event_name : relation.source_event_name) ??
       null;
-    const type = relation.relation_type;
-    const description = relation.description_zh_cn ?? "";
-    const causal =
-      type === "leads_to" || type === "causes" || type === "contributes_to";
-    let tag: string;
-    switch (type) {
-      case "precedes":
-        tag = isSource ? "后续" : "前置";
-        break;
-      case "follows":
-        tag = isSource ? "前置" : "后续";
-        break;
-      case "leads_to":
-        tag = isSource ? "后续 · 由它引发" : "前置 · 导因";
-        break;
-      case "causes":
-        tag = isSource ? "后续 · 受其影响" : "前置 · 影响源";
-        break;
-      case "contributes_to":
-        tag = isSource ? "后续 · 由其促成" : "前置 · 促成因素";
-        break;
-      case "part_of":
-        tag = "从属事件";
-        break;
-      default:
-        tag = relationLabel(type);
-        break;
+    const type = (relation.relation_type ?? "").trim().toLowerCase();
+    const tierInfo = relationTier(type);
+    const normalized = normalizeRelationDirection(relation, years);
+    let direction: RelatedEventDirection = "related";
+    if (KNOWN_RELATION_TYPES.has(type) && tierInfo.tier !== "belongs") {
+      if (normalized.fromId === eventId) direction = "after";
+      else if (normalized.toId === eventId) direction = "before";
     }
+    const description = (relation.description_zh_cn ?? "").trim();
+    const tierRank = RELATION_TIER_RANK[tierInfo.tier] ?? 2;
+    const confidence = relation.confidence ?? 0;
+    const rawYear = years[other_id];
+    const otherYear =
+      typeof rawYear === "number" && Number.isFinite(rawYear) && rawYear !== 0
+        ? rawYear
+        : null;
     const existing = rows.get(other_id);
     if (!existing) {
-      rows.set(other_id, { other_id, other_name, tag, description, causal });
-      continue;
+      rows.set(other_id, {
+        other_id,
+        other_name,
+        tag: tierInfo.label,
+        description,
+        direction,
+        tierRank,
+        confidence,
+        otherYear,
+        order: index,
+      });
+      return;
     }
-    if (causal && !existing.causal) existing.tag = tag;
-    if (description && !existing.description)
+    const better =
+      tierRank < existing.tierRank ||
+      (tierRank === existing.tierRank && confidence > existing.confidence);
+    if (better) {
+      existing.tag = tierInfo.label;
+      existing.direction = direction;
+      existing.tierRank = tierRank;
+      existing.confidence = confidence;
+      if (description) existing.description = description;
+    } else if (description && !existing.description) {
       existing.description = description;
-  }
-  const rank = (tag: string) =>
-    tag.startsWith("前置") ? 0 : tag.startsWith("后续") ? 2 : 1;
+    }
+  });
+  const rank = (direction: RelatedEventDirection) =>
+    direction === "before" ? 0 : direction === "related" ? 1 : 2;
   return Array.from(rows.values())
-    .map(({ other_id, other_name, tag, description }) => ({
+    .sort((a, b) => {
+      const byDirection = rank(a.direction) - rank(b.direction);
+      if (byDirection !== 0) return byDirection;
+      if (a.otherYear !== null && b.otherYear !== null) {
+        if (a.otherYear !== b.otherYear) return a.otherYear - b.otherYear;
+      } else if (a.otherYear !== null) {
+        return -1;
+      } else if (b.otherYear !== null) {
+        return 1;
+      }
+      return a.order - b.order;
+    })
+    .map(({ other_id, other_name, tag, description, direction }) => ({
       other_id,
       other_name,
       tag,
       description,
-    }))
-    .sort((a, b) => rank(a.tag) - rank(b.tag));
-}
-function relationLabel(value: string): string {
-  return (
-    (
-      {
-        precedes: "前置",
-        follows: "后续",
-        leads_to: "推进",
-        causes: "影响",
-        contributes_to: "促成",
-        related_to: "相关",
-      } as Record<string, string>
-    )[value] || value
-  );
+      direction,
+    }));
 }
 function evidenceRoleLabel(value: string | null | undefined): string {
   return (

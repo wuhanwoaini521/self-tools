@@ -1,0 +1,2344 @@
+/* ==========================================================================
+ * 历史长河（HistoryRiver）与视图切换 / 故事走读
+ *
+ * 适配 v4 白天视觉：背景退后、内容卡近实白 + 浅灰边 + 软影、烟紫主色、
+ * 圆角卡 16 / 控件 10、动效克制 ease-out，reduced-motion 全部关掉。
+ * 颜色只消费全局 token（带浅色兜底），不写死主题。
+ * ========================================================================== */
+
+.history-river,
+.history-viewbar,
+.history-star-placeholder {
+  --river-ink: var(--text, #262422);
+  --river-muted: var(--muted, #6a645d);
+  --river-faint: var(--faint, #7f7871);
+  --river-accent: var(--accent, #776a93);
+  --river-accent-ink: var(--accent-hover, #6f6388);
+  --river-accent-soft: var(--accent-soft, rgba(127, 114, 156, 0.12));
+  --river-accent-border: var(--accent-selected-border, rgba(127, 114, 156, 0.3));
+  --river-card: var(--card-bg, var(--panel-raised, #ffffff));
+  --river-card-solid: var(--surface-raised, var(--panel-raised, #ffffff));
+  --river-card-soft: var(--panel, #fbfaf8);
+  --river-border: var(--card-border, var(--line, rgba(56, 48, 40, 0.1)));
+  --river-line-soft: var(--line-soft, rgba(56, 48, 40, 0.06));
+  --river-shadow: var(--card-shadow-soft, 0 10px 26px rgba(74, 61, 46, 0.08));
+  --river-shadow-hover: var(--card-shadow, 0 12px 30px rgba(74, 61, 46, 0.12));
+  --river-radius-card: 16px;
+  --river-radius-control: 10px;
+  --river-ease: var(--motion-ease, cubic-bezier(0.22, 1, 0.36, 1));
+  --river-water-teal: #7fa9a1;
+  --river-water-violet: #8d7fa8;
+  color: var(--river-ink);
+}
+
+.history-river {
+  max-width: 1240px;
+  margin: 0 auto;
+  padding-top: 2px;
+}
+
+.history-river *,
+.history-viewbar *,
+.history-star-placeholder *,
+.history-v2-walk * {
+  box-sizing: border-box;
+}
+
+.history-river button:focus-visible,
+.history-viewbar button:focus-visible,
+.history-star-placeholder button:focus-visible,
+.history-v2-walk button:focus-visible,
+.history-v2-flow-event:focus-visible,
+.history-v2-story-nav-item:focus-visible {
+  outline: 2px solid var(--river-accent, var(--accent, #776a93));
+  outline-offset: 2px;
+}
+
+/* ---------- 首屏标题区 ---------- */
+.river-hero {
+  padding: 14px 0 16px;
+  border-bottom: 1px solid var(--river-border);
+}
+
+.river-eyebrow {
+  display: block;
+  color: var(--river-accent-ink);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.16em;
+}
+
+.river-hero h1 {
+  margin: 7px 0 7px;
+  color: var(--river-ink);
+  font-family: Georgia, "Noto Serif SC", "Songti SC", serif;
+  font-size: clamp(28px, 4vw, 40px);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  line-height: 1.16;
+}
+
+.river-hero p {
+  max-width: 42em;
+  margin: 0;
+  color: var(--river-muted);
+  font-size: 13.5px;
+  line-height: 1.68;
+}
+
+.river-hero-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.river-encoding {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.river-encoding li {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--river-muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.river-encoding i {
+  display: inline-block;
+  flex: 0 0 auto;
+}
+
+.river-encoding-wide {
+  width: 26px;
+  height: 6px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #a8bfb0, #6b9082, #527a6d);
+  box-shadow: 0 0 0 1px rgba(82, 122, 109, 0.12);
+}
+
+.river-encoding-bend {
+  width: 22px;
+  height: 10px;
+  border-bottom: 2px solid #64897c;
+  border-radius: 0 0 12px 12px;
+  transform: rotate(-6deg);
+}
+
+.river-encoding-branch {
+  width: 18px;
+  height: 9px;
+  border-bottom: 2px solid #93b3a3;
+  border-left: 2px solid #93b3a3;
+  border-radius: 0 0 0 10px;
+  transform: skewX(-18deg);
+}
+
+/* ---------- 通用小节头 ---------- */
+.river-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px 16px;
+  margin-bottom: 10px;
+}
+
+.river-section-head h2 {
+  margin: 0;
+  color: var(--river-ink);
+  font-family: Georgia, "Noto Serif SC", "Songti SC", serif;
+  font-size: 21px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.river-section-head small {
+  color: var(--river-faint);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* ---------- 先看这 3 个故事 ---------- */
+.river-stories {
+  padding: 12px 0 2px;
+}
+
+.river-story-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.river-story-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  min-width: 0;
+  padding: 13px 14px 12px;
+  border: 1px solid var(--river-border);
+  border-radius: var(--river-radius-card);
+  background: var(--river-card);
+  color: var(--river-ink);
+  box-shadow: var(--river-shadow);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 220ms var(--river-ease),
+    box-shadow 220ms var(--river-ease),
+    transform 220ms var(--river-ease);
+}
+
+.river-story-card:hover {
+  border-color: var(--river-accent-border);
+  box-shadow: var(--river-shadow-hover);
+  transform: translateY(-2px);
+}
+
+.river-story-years {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--river-accent-ink);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.river-story-card strong {
+  color: var(--river-ink);
+  font-family: Georgia, "Noto Serif SC", "Songti SC", serif;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.river-story-card p {
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  color: var(--river-muted);
+  font-size: 12px;
+  line-height: 1.55;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+.river-story-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 0;
+  color: var(--river-accent-ink);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.river-story-card:hover .river-story-more svg {
+  transform: translateX(2px);
+}
+
+.river-story-more svg {
+  transition: transform 200ms var(--river-ease);
+}
+
+/* ---------- 朝代河段总览：一条弯曲的长河（SVG） ---------- */
+.river-overview {
+  min-width: 0;
+  padding: 10px 0 0;
+}
+
+.river-ends {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 0;
+  padding: 0 4px;
+  color: var(--river-faint);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+
+.river-overview-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px 10px;
+}
+
+.history-river .river-overview .river-overview-tools button.river-zoom-reset:not([disabled]) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 12px;
+  border: 1px solid var(--river-accent-border);
+  border-radius: 999px;
+  background: var(--river-accent-soft);
+  color: var(--river-accent-ink);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.4;
+  cursor: pointer;
+  transition:
+    background 200ms var(--river-ease),
+    border-color 200ms var(--river-ease),
+    color 200ms var(--river-ease);
+}
+
+.history-river .river-overview .river-overview-tools button.river-zoom-reset:hover:not([disabled]),
+.history-river .river-overview .river-overview-tools button.river-zoom-reset:focus-visible:not([disabled]) {
+  border-color: var(--river-accent);
+  background: var(--river-card-solid);
+  color: var(--river-accent-ink);
+}
+
+/* 河道直接落在页面底色上：无卡片框，左右渐隐提示可横向滑动。 */
+.river-segments-viewport {
+  position: relative;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0;
+  border: 0;
+  border-radius: 18px;
+  background: transparent;
+  box-shadow: none;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(71, 111, 99, 0.28) transparent;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  -webkit-mask-image: linear-gradient(
+    90deg,
+    transparent 0,
+    #000 26px,
+    #000 calc(100% - 26px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    90deg,
+    transparent 0,
+    #000 26px,
+    #000 calc(100% - 26px),
+    transparent 100%
+  );
+}
+
+.river-segments-viewport:focus-visible {
+  outline: 2px solid var(--river-accent);
+  outline-offset: 4px;
+}
+
+.river-segments-viewport::-webkit-scrollbar {
+  height: 6px;
+}
+
+.river-segments-viewport::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.river-segments-viewport::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: rgba(71, 111, 99, 0.24);
+}
+
+.river-segments-viewport::-webkit-scrollbar-thumb:hover {
+  background: rgba(71, 111, 99, 0.4);
+}
+
+.river-canvas {
+  position: relative;
+  width: 100%;
+}
+
+.river-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: hidden;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* 入场：水面柔和显现（不用 clip-path，避免 SVG <g> 被裁到只剩一角）。 */
+.river-water-group {
+  animation: river-grow 0.9s ease both;
+}
+
+@keyframes river-grow {
+  from {
+    opacity: 0.35;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.river-branch-art {
+  animation: river-fade 0.9s ease both;
+}
+
+@keyframes river-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* 河面层次：浅滩实色 → 青灰水面（渐变走 SVG 属性）→ 水心高光 → 偏心流光 → 岸线。 */
+.river-shoal {
+  fill: #d9c9a8;
+  opacity: 0.28;
+  pointer-events: none;
+}
+
+/* 渐变由 path 的 fill 属性引用，避免外部 CSS url(#…) 基址/覆盖导致水面失效。 */
+
+.river-sheen {
+  fill: #cfe0d4;
+  opacity: 0.32;
+  pointer-events: none;
+}
+
+.river-center-highlight {
+  fill: none;
+  stroke: rgba(240, 248, 243, 0.16);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+
+.river-flow {
+  fill: none;
+  stroke: rgba(240, 248, 243, 0.28);
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-dasharray: 34 150;
+  animation: river-flow 9s linear infinite;
+  pointer-events: none;
+}
+
+.river-flow--second {
+  stroke: rgba(240, 248, 243, 0.18);
+  stroke-dasharray: 22 190;
+  animation-duration: 13s;
+}
+
+@keyframes river-flow {
+  to {
+    stroke-dashoffset: -368;
+  }
+}
+
+.river-bank {
+  fill: none;
+  stroke: #8a7653;
+  stroke-width: 1.8;
+  opacity: 0.88;
+  pointer-events: none;
+}
+
+/* 南岸单侧分汊：细、浅青，汇回主干不穿越。 */
+.river-branch-halo {
+  fill: none;
+  stroke: #e2d5ba;
+  stroke-width: 16;
+  stroke-linecap: round;
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+.river-branch-water {
+  fill: none;
+  stroke: #93b3a3;
+  stroke-width: 9.5;
+  stroke-linecap: round;
+  opacity: 0.85;
+  pointer-events: none;
+  transition:
+    stroke 240ms var(--river-ease),
+    opacity 240ms var(--river-ease);
+}
+
+.river-branch-art.is-selected .river-branch-water {
+  stroke: #7fa99a;
+  opacity: 1;
+}
+
+.river-branch-flow {
+  fill: none;
+  stroke: rgba(240, 248, 243, 0.48);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-dasharray: 20 70;
+  animation: river-branch-flow 8s linear infinite;
+  pointer-events: none;
+}
+
+@keyframes river-branch-flow {
+  to {
+    stroke-dashoffset: -180;
+  }
+}
+
+/* 选中段：深一档青绿水面 + 赭石圆点。 */
+.river-deep {
+  opacity: 0.95;
+  pointer-events: none;
+}
+
+.river-marker-ring {
+  fill: rgba(176, 106, 53, 0.14);
+  stroke: rgba(176, 106, 53, 0.42);
+  stroke-width: 1.6;
+  pointer-events: none;
+}
+
+.river-marker {
+  fill: #b06a35;
+  stroke: #f6f1e7;
+  stroke-width: 2.5;
+  pointer-events: none;
+}
+
+/* 河段热区与标签：SVG 元素不写 button，避免被全局 button 规则染色；
+ * 仍用完整祖先链，靠自然特异性盖过主题层。 */
+.history-river .river-overview .river-segments-viewport .river-canvas .river-svg .river-seg {
+  cursor: pointer;
+  outline: none;
+}
+
+.history-river .river-overview .river-segments-viewport .river-canvas .river-svg .river-seg-hit {
+  fill: rgba(0, 0, 0, 0);
+  stroke: transparent;
+  stroke-width: 0;
+  pointer-events: all;
+}
+
+.history-river .river-overview .river-segments-viewport .river-canvas .river-svg .river-seg-glow {
+  fill: rgba(255, 255, 255, 0.16);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 220ms var(--river-ease);
+}
+
+.history-river .river-overview .river-segments-viewport .river-canvas .river-svg .river-seg:hover .river-seg-glow,
+.history-river .river-overview .river-segments-viewport .river-canvas .river-svg .river-seg:focus-visible .river-seg-glow {
+  opacity: 1;
+}
+
+.history-river .river-overview .river-segments-viewport .river-canvas .river-svg .river-seg.is-selected .river-seg-glow {
+  opacity: 0;
+}
+
+.history-river .river-overview .river-segments-viewport .river-canvas .river-svg .river-seg:focus-visible .river-seg-hit {
+  stroke: #ffffff;
+  stroke-width: 2.5;
+  stroke-opacity: 0.85;
+  vector-effect: non-scaling-stroke;
+}
+
+.river-label {
+  font-family: "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.river-label--in {
+  fill: #f4f7f1;
+  font-size: 16px;
+  letter-spacing: 0.16em;
+  text-shadow: 0 1px 3px rgba(40, 70, 60, 0.45);
+  pointer-events: auto;
+  transition:
+    fill 220ms var(--river-ease),
+    text-shadow 220ms var(--river-ease);
+}
+
+.river-label--shore {
+  fill: var(--river-ink, #3c382f);
+  font-size: 16px;
+  text-shadow: 0 1px 0 rgba(255, 255, 255, 0.35);
+  pointer-events: auto;
+  transition: fill 220ms var(--river-ease);
+}
+
+.river-year {
+  font-family: "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  -webkit-user-select: none;
+  user-select: none;
+  pointer-events: auto;
+}
+
+.river-year--in {
+  fill: rgba(244, 247, 241, 0.82);
+}
+
+.river-year--shore {
+  fill: var(--river-faint, #9a8d72);
+}
+
+.history-river .river-overview .river-segments-viewport .river-canvas .river-svg .river-seg:hover .river-label--shore,
+.history-river .river-overview .river-segments-viewport .river-canvas .river-svg .river-seg:focus-visible .river-label--shore {
+  fill: #476f63;
+}
+
+.history-river .river-overview .river-segments-viewport .river-canvas .river-svg .river-seg.is-selected .river-label--shore {
+  fill: #8a4f22;
+}
+
+.history-river .river-overview .river-segments-viewport .river-canvas .river-svg .river-seg.is-selected .river-year--shore {
+  fill: #9b6b3f;
+}
+
+.history-river .river-overview .river-segments-viewport .river-canvas .river-svg .river-seg.is-selected .river-label {
+  font-weight: 800;
+  letter-spacing: 0.06em;
+}
+
+.history-river .river-overview .river-segments-viewport .river-canvas .river-svg .river-seg[data-period-id="period-tang"].is-selected .river-label {
+  font-weight: 900;
+  letter-spacing: 0.04em;
+}
+
+.history-river .river-overview .river-segments-viewport .river-canvas .river-svg .river-seg.is-selected .river-label--in {
+  fill: #ffffff;
+  text-shadow: 0 1px 4px rgba(8, 28, 23, 0.85);
+}
+
+.history-river .river-overview .river-segments-viewport .river-canvas .river-svg .river-seg.is-selected .river-label--shore {
+  fill: #7a4318;
+  text-shadow: 0 1px 0 rgba(255, 255, 255, 0.6);
+}
+
+.river-leader {
+  stroke: #a89572;
+  stroke-width: 1.2;
+  opacity: 0.9;
+  pointer-events: none;
+}
+
+.river-anchor-dot {
+  fill: #476f63;
+  opacity: 0.7;
+  pointer-events: none;
+}
+
+/* 支流标签：长在支流旁，整块透明热区可点，分组多政权时弹出小菜单。 */
+.history-river .river-overview .river-segments-viewport .river-canvas .river-svg .river-branch {
+  cursor: pointer;
+  outline: none;
+}
+
+.history-river .river-overview .river-segments-viewport .river-canvas .river-svg .river-branch-label-hit {
+  fill: rgba(255, 255, 255, 0);
+  pointer-events: all;
+  transition: fill 200ms var(--river-ease);
+}
+
+.history-river .river-overview .river-segments-viewport .river-canvas .river-svg .river-branch:hover .river-branch-label-hit,
+.history-river .river-overview .river-segments-viewport .river-canvas .river-svg .river-branch:focus-visible .river-branch-label-hit,
+.history-river .river-overview .river-segments-viewport .river-canvas .river-svg .river-branch.is-open .river-branch-label-hit {
+  fill: rgba(255, 255, 255, 0.55);
+}
+
+.history-river .river-overview .river-segments-viewport .river-canvas .river-svg .river-branch:focus-visible .river-branch-label-hit {
+  stroke: #476f63;
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+}
+
+.river-branch-label {
+  fill: #5d6f66;
+  font-family: "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  font-size: 13.5px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
+  transition: fill 200ms var(--river-ease);
+}
+
+.history-river .river-overview .river-segments-viewport .river-canvas .river-svg .river-branch:hover .river-branch-label,
+.history-river .river-overview .river-segments-viewport .river-canvas .river-svg .river-branch.is-selected .river-branch-label,
+.history-river .river-overview .river-segments-viewport .river-canvas .river-svg .river-branch.is-open .river-branch-label {
+  fill: #8a4f22;
+}
+
+.river-branch-marker {
+  fill: #b06a35;
+  stroke: #f6f1e7;
+  stroke-width: 2;
+  pointer-events: none;
+}
+
+/* 并立政权选择小菜单：与 v4 卡片同一套表面与描边。 */
+.history-river .river-overview .river-branch-menu {
+  position: absolute;
+  z-index: 8;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 174px;
+  max-width: 250px;
+  padding: 8px;
+  border: 1px solid var(--river-border);
+  border-radius: 12px;
+  background: var(--river-card-solid);
+  box-shadow: var(--river-shadow-hover);
+  color: var(--river-ink);
+  transform: translate(-50%, calc(-100% - 12px));
+}
+
+.history-river .river-overview .river-branch-menu.is-align-right {
+  transform: translate(-100%, calc(-100% - 12px));
+}
+
+.river-branch-menu-title {
+  display: block;
+  padding: 2px 8px 6px;
+  color: var(--river-faint);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  white-space: nowrap;
+}
+
+.history-river .river-overview .river-branch-menu button.river-branch-menu-item:not([disabled]) {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  margin: 0;
+  padding: 7px 9px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--river-ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transform: none;
+  transition:
+    background 180ms var(--river-ease),
+    border-color 180ms var(--river-ease),
+    color 180ms var(--river-ease);
+}
+
+.history-river .river-overview .river-branch-menu button.river-branch-menu-item:hover:not([disabled]),
+.history-river .river-overview .river-branch-menu button.river-branch-menu-item:focus-visible:not([disabled]) {
+  border-color: var(--river-accent-border);
+  background: var(--river-accent-soft);
+  color: var(--river-ink);
+}
+
+.history-river .river-overview .river-branch-menu button.river-branch-menu-item.is-selected:not([disabled]) {
+  border-color: var(--river-accent-border);
+  background: var(--river-accent-soft);
+  color: var(--river-accent-ink);
+}
+
+.river-branch-menu-item strong {
+  font-size: 13.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.river-branch-menu-item small {
+  color: var(--river-faint);
+  font-size: 10.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+/* ---------- 朝代放大区 ---------- */
+.river-period {
+  margin-top: 26px;
+  padding: 24px 26px 30px;
+  border: 1px solid var(--river-border);
+  border-radius: var(--river-radius-card);
+  background: var(--river-card);
+  box-shadow: var(--river-shadow);
+}
+
+.river-period-hero {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px 30px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--river-line-soft);
+}
+
+.river-period-heading {
+  min-width: 0;
+}
+
+.river-period-hero h2 {
+  margin: 7px 0 4px;
+  color: var(--river-ink);
+  font-family: Georgia, "Noto Serif SC", "Songti SC", serif;
+  font-size: clamp(30px, 4vw, 42px);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  line-height: 1.15;
+}
+
+.river-period-years {
+  margin: 0;
+  color: var(--river-accent-ink);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.river-period-liner {
+  margin: 7px 0 0;
+  color: var(--river-muted);
+  font-size: 14px;
+  line-height: 1.7;
+}
+
+.river-period-stats {
+  display: grid;
+  flex: 0 0 auto;
+  justify-items: end;
+  gap: 1px;
+  min-width: 84px;
+  padding-left: 20px;
+  border-left: 2px solid var(--river-accent);
+}
+
+.river-period-stats strong {
+  color: var(--river-accent-ink);
+  font-family: Georgia, "Noto Serif SC", "Songti SC", serif;
+  font-size: 30px;
+  font-weight: 600;
+  line-height: 1.1;
+}
+
+.river-period-stats span {
+  color: var(--river-faint);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.river-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+  margin-top: 16px;
+  padding: 9px 12px;
+  border: 1px solid var(--river-line-soft);
+  border-radius: var(--river-radius-control);
+  background: color-mix(in srgb, var(--river-card-soft) 74%, transparent);
+  color: var(--river-muted);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.river-legend strong {
+  color: var(--river-ink);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+}
+
+.river-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.river-legend-item i {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--river-accent);
+}
+
+.river-legend-item.is-caused i {
+  background: #9a6a78;
+}
+
+.river-legend-item.is-helped i {
+  background: #8d82ad;
+}
+
+.river-legend-item.is-before i {
+  background: #93a59c;
+}
+
+.river-legend-item em {
+  color: var(--river-ink);
+  font-style: normal;
+  font-weight: 700;
+}
+
+.river-stream-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin-top: 14px;
+  color: var(--river-muted);
+  font-size: 12px;
+}
+
+.river-stream-toolbar p {
+  margin: 0;
+  line-height: 1.6;
+}
+
+.river-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 11px;
+  border: 1px solid var(--river-border);
+  border-radius: var(--river-radius-control);
+  background: var(--river-card-solid);
+  color: var(--river-accent-ink);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition:
+    border-color 180ms var(--river-ease),
+    background 180ms var(--river-ease);
+}
+
+.river-toggle small {
+  color: var(--river-faint);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+
+.river-toggle:hover {
+  border-color: var(--river-accent-border);
+  background: var(--river-accent-soft);
+}
+
+.river-toggle[aria-pressed="true"] {
+  border-color: var(--river-accent);
+  background: var(--river-accent-soft);
+}
+
+.river-stages {
+  display: grid;
+  gap: 22px;
+  margin-top: 16px;
+}
+
+.river-stage-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px dashed var(--river-border);
+}
+
+.river-stage-head h3 {
+  margin: 0;
+  color: var(--river-ink);
+  font-family: Georgia, "Noto Serif SC", "Songti SC", serif;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
+.river-stage-head small {
+  color: var(--river-faint);
+  font-size: 11px;
+}
+
+/* ---------- 纵向顺流事件带 ---------- */
+.river-stream {
+  position: relative;
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 4px 0 2px;
+  list-style: none;
+}
+
+.river-stream::before {
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  left: 10px;
+  width: 2px;
+  border-radius: 2px;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--river-accent) 34%, transparent),
+    color-mix(in srgb, var(--river-accent) 12%, transparent)
+  );
+  content: "";
+}
+
+.river-event-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+  min-width: 0;
+}
+
+.river-event-node {
+  position: relative;
+  z-index: 1;
+  justify-self: center;
+  width: 11px;
+  height: 11px;
+  margin-top: 17px;
+  border: 2px solid color-mix(in srgb, var(--river-accent) 58%, var(--river-card));
+  border-radius: 50%;
+  background: var(--river-card-solid);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--river-card) 90%, transparent);
+}
+
+.river-event-card {
+  display: grid;
+  justify-items: start;
+  gap: 5px;
+  min-width: 0;
+}
+
+.river-event-main {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  width: 100%;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--river-border);
+  border-radius: 14px;
+  background: var(--river-card-solid);
+  color: var(--river-ink);
+  box-shadow: var(--river-shadow);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 200ms var(--river-ease),
+    box-shadow 200ms var(--river-ease),
+    transform 200ms var(--river-ease);
+}
+
+.river-event-main:hover {
+  border-color: var(--river-accent-border);
+  box-shadow: var(--river-shadow-hover);
+  transform: translateX(2px);
+}
+
+.river-event-card.is-critical .river-event-main {
+  border-left: 3px solid var(--river-accent);
+}
+
+.river-event-year {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  color: var(--river-accent-ink);
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.5;
+}
+
+.river-event-year i {
+  padding: 1px 6px;
+  border: 1px solid var(--river-line-soft);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--river-card-soft) 80%, transparent);
+  color: var(--river-muted);
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 600;
+}
+
+.river-event-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 9px;
+  min-width: 0;
+}
+
+.river-event-title-row strong {
+  color: var(--river-ink);
+  font-family: Georgia, "Noto Serif SC", "Songti SC", serif;
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.river-event-badge {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid color-mix(in srgb, var(--river-accent) 26%, transparent);
+  border-radius: 999px;
+  background: var(--river-accent-soft);
+  color: var(--river-accent-ink);
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 700;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.river-event-main p {
+  margin: 0;
+  color: var(--river-muted);
+  font-size: 12.5px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+/* 关系标签条 */
+.river-rel-link {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin: -2px 0 -2px 34px;
+  padding: 2px 0;
+  list-style: none;
+  color: var(--river-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.river-rel-link-node {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--river-accent);
+  opacity: 0.6;
+}
+
+.river-rel-label {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid color-mix(in srgb, var(--river-accent) 26%, transparent);
+  border-radius: 999px;
+  background: var(--river-accent-soft);
+  color: var(--river-accent-ink);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.river-rel-label.is-caused {
+  border-color: color-mix(in srgb, #9a6a78 32%, transparent);
+  background: color-mix(in srgb, #9a6a78 12%, transparent);
+  color: #7d4f5d;
+}
+
+.river-rel-label.is-helped {
+  border-color: color-mix(in srgb, #8d82ad 32%, transparent);
+  background: color-mix(in srgb, #8d82ad 12%, transparent);
+  color: #5f5580;
+}
+
+.river-rel-label.is-before {
+  border-color: color-mix(in srgb, #93a59c 34%, transparent);
+  background: color-mix(in srgb, #93a59c 14%, transparent);
+  color: #4f6359;
+}
+
+.river-rel-desc {
+  color: var(--river-muted);
+  overflow-wrap: anywhere;
+}
+
+.river-rel-chip {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 7px;
+  max-width: 100%;
+  padding: 4px 8px;
+  border: 1px solid var(--river-line-soft);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--river-card-soft) 86%, transparent);
+  color: var(--river-muted);
+  font: inherit;
+  font-size: 10.5px;
+  line-height: 1.45;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 180ms var(--river-ease);
+}
+
+.river-rel-chip:hover {
+  border-color: var(--river-accent-border);
+}
+
+.river-rel-chip em {
+  color: var(--river-muted);
+  font-style: normal;
+  overflow-wrap: anywhere;
+}
+
+.river-stage-more {
+  margin-top: 10px;
+  padding-left: 34px;
+}
+
+.river-more-button {
+  padding: 8px 14px;
+  border: 1px solid var(--river-border);
+  border-radius: var(--river-radius-control);
+  background: var(--river-card-solid);
+  color: var(--river-accent-ink);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition:
+    border-color 180ms var(--river-ease),
+    background 180ms var(--river-ease);
+}
+
+.river-more-button:hover {
+  border-color: var(--river-accent-border);
+  background: var(--river-accent-soft);
+}
+
+.river-period-empty,
+.river-period-loading {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+  margin-top: 16px;
+  padding: 22px 18px;
+  border: 1px dashed var(--river-border);
+  border-radius: var(--river-radius-control);
+  background: color-mix(in srgb, var(--river-card-soft) 64%, transparent);
+  color: var(--river-muted);
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.river-period-empty strong {
+  color: var(--river-ink);
+  font-family: Georgia, "Noto Serif SC", "Songti SC", serif;
+  font-size: 19px;
+  font-weight: 600;
+}
+
+.river-period-empty p {
+  margin: 0;
+  max-width: 36em;
+}
+
+.river-period-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.river-loading-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--river-accent);
+  animation: river-loading-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes river-loading-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+/* ---------- 朝代放大：弯曲事件河 + 故事支流走读 ---------- */
+.river-zoom {
+  min-width: 0;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--river-line-soft);
+}
+
+.river-zoom-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 14px;
+  margin-bottom: 8px;
+}
+
+.river-zoom-head h3 {
+  margin: 0;
+  color: var(--river-ink);
+  font-family: Georgia, "Noto Serif SC", "Songti SC", serif;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
+.river-zoom-head small {
+  color: var(--river-faint);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.river-zoom-viewport {
+  position: relative;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  border-radius: 14px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(71, 111, 99, 0.28) transparent;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+}
+
+.river-zoom-viewport:focus-visible {
+  outline: 2px solid var(--river-accent);
+  outline-offset: 4px;
+}
+
+.river-zoom-viewport::-webkit-scrollbar {
+  height: 6px;
+}
+
+.river-zoom-viewport::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.river-zoom-viewport::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: rgba(71, 111, 99, 0.24);
+}
+
+/* 事件河画布与叠层 SVG：容器改用 river-zoom-layer、叠层改用 river-zoom-story-svg，
+ * 避开全局 `[class*="-card"]` / `[class*="-overlay"]`；这里仍显式清掉可能的背景/阴影/描边/毛玻璃。 */
+.history-river .river-period .river-zoom .river-zoom-viewport .river-zoom-canvas,
+.history-river .river-period .river-zoom .river-zoom-viewport .river-zoom-canvas .river-zoom-svg,
+.history-river .river-period .river-zoom .river-zoom-viewport .river-zoom-canvas .river-zoom-story-svg {
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: none;
+  border: none;
+  border-radius: 0;
+}
+
+/* 画布高度只由固定 viewBox 比例决定，SVG 叠层绝对定位不参与撑高。
+ * --river-zoom-aspect 由 HistoryRiver.tsx 按当前 zoomViewHeight 同步。 */
+.river-zoom-canvas {
+  position: relative;
+  width: 100%;
+  min-width: 1120px;
+  aspect-ratio: var(--river-zoom-aspect, 1440 / 560);
+}
+
+.river-zoom-svg {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* 故事支流叠放层：在卡片之上保证赭色弧线和 9 个节点不被卡片遮住；
+ * 只有节点本身接收点击，不挡卡片与河面交互。 */
+.history-river .river-period .river-zoom .river-zoom-viewport .river-zoom-canvas .river-zoom-story-svg {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: none;
+  border: none;
+  pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.river-zoom-story-svg .river-story-node {
+  pointer-events: auto;
+}
+
+/* 事件河水面不做 clip-path 入场裁切，保证点击放大后立即完整可见。 */
+.river-zoom-water-group {
+  animation: none;
+}
+
+/* 浅滩只用低透明实色，不用 blur filter（filter 区域在大画布上会发灰）。 */
+.river-zoom-shoal {
+  fill: #d9c9a8;
+  opacity: 0.22;
+  pointer-events: none;
+}
+
+/* 事件河水面用确定性实色：水墨青灰河面 + 深青水心，不依赖 url(#…) 解析。 */
+.river-zoom-band {
+  fill: #5f8378;
+  pointer-events: none;
+}
+
+.river-zoom-channel {
+  fill: #35544c;
+  opacity: 0.82;
+  pointer-events: none;
+}
+
+.river-zoom-sheen {
+  fill: #e4efe8;
+  opacity: 0.16;
+  pointer-events: none;
+}
+
+.river-zoom-highlight {
+  fill: none;
+  stroke: rgba(240, 248, 243, 0.34);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+
+.river-zoom-current {
+  fill: none;
+  stroke: rgba(240, 248, 243, 0.4);
+  stroke-width: 2.1;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+
+.river-zoom-bank {
+  fill: none;
+  stroke: #3f5d54;
+  stroke-width: 2.2;
+  opacity: 0.95;
+  pointer-events: none;
+}
+
+.river-zoom-stage-guide {
+  stroke: #6f6450;
+  stroke-width: 1.1;
+  stroke-dasharray: 2 6;
+  opacity: 0.48;
+  pointer-events: none;
+}
+
+.river-zoom-stage-tick {
+  stroke: rgba(250, 245, 234, 0.86);
+  stroke-width: 1.8;
+  pointer-events: none;
+}
+
+.river-zoom-stage-notch {
+  stroke: #3f5d54;
+  stroke-width: 1.8;
+  opacity: 0.95;
+  pointer-events: none;
+}
+
+.river-zoom-stage-label {
+  fill: #8d8376;
+  font-family: "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  opacity: 0.86;
+  pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.river-zoom-leader {
+  stroke: #4a3218;
+  stroke-width: 1.8;
+  opacity: 0.95;
+  pointer-events: none;
+}
+
+.river-zoom-node {
+  cursor: pointer;
+  outline: none;
+}
+
+.river-zoom-node-hit {
+  fill: rgba(0, 0, 0, 0);
+  pointer-events: all;
+}
+
+.river-zoom-node-dot {
+  transition:
+    stroke 180ms var(--river-ease),
+    stroke-width 180ms var(--river-ease),
+    filter 180ms var(--river-ease);
+}
+
+.river-zoom-node.is-critical .river-zoom-node-dot {
+  fill: #1f3b34;
+  stroke: #fffaf0;
+  stroke-width: 2.6;
+}
+
+.river-zoom-node.is-major .river-zoom-node-dot {
+  fill: #fff8ea;
+  stroke: #27453d;
+  stroke-width: 2.6;
+}
+
+.river-zoom-node.is-minor .river-zoom-node-dot {
+  fill: #cfe2d8;
+  stroke: #4f7165;
+  stroke-width: 1.3;
+  opacity: 0.55;
+}
+
+.river-zoom-node.is-major .river-zoom-node-dot,
+.river-zoom-node.is-critical .river-zoom-node-dot {
+  opacity: 1;
+}
+
+.river-zoom-node:hover .river-zoom-node-dot,
+.river-zoom-node:focus-visible .river-zoom-node-dot,
+.river-zoom-node.is-active .river-zoom-node-dot {
+  stroke: #b06a35;
+  stroke-width: 2.8;
+  opacity: 1;
+  filter: drop-shadow(0 0 4px rgba(176, 106, 53, 0.55));
+}
+
+.river-zoom-node:focus-visible .river-zoom-node-hit {
+  stroke: #b06a35;
+  stroke-width: 1.5;
+  stroke-dasharray: none;
+  vector-effect: non-scaling-stroke;
+}
+
+/* major 事件节点常显小字标签：贴节点两岸交替+错层，描边保证河面上可读。 */
+.river-zoom-node-label,
+.river-zoom-node-year,
+.river-zoom-node-hover-label {
+  font-family: "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  paint-order: stroke fill;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.river-zoom-node-label {
+  fill: #27453d;
+  stroke: rgba(255, 253, 248, 0.95);
+  stroke-width: 3px;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  pointer-events: auto;
+  transition: fill 180ms var(--river-ease);
+}
+
+.river-zoom-node-year {
+  fill: #7b6a4d;
+  stroke: rgba(255, 253, 248, 0.9);
+  stroke-width: 2.4px;
+  font-size: 9.5px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  pointer-events: auto;
+}
+
+.river-zoom-node.is-major:hover .river-zoom-node-label,
+.river-zoom-node.is-major:focus-visible .river-zoom-node-label,
+.river-zoom-node.is-active .river-zoom-node-label {
+  fill: #8a4f22;
+}
+
+.river-zoom-node.is-major:hover .river-zoom-node-year,
+.river-zoom-node.is-major:focus-visible .river-zoom-node-year,
+.river-zoom-node.is-active .river-zoom-node-year {
+  fill: #8a4f22;
+}
+
+/* minor 小点默认只显示圆点，悬停/聚焦才浮出名字。 */
+.river-zoom-node-hover-label {
+  fill: #27453d;
+  stroke: rgba(255, 253, 248, 0.95);
+  stroke-width: 3px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 160ms var(--river-ease);
+}
+
+.river-zoom-node.is-minor:hover .river-zoom-node-hover-label,
+.river-zoom-node.is-minor:focus-visible .river-zoom-node-hover-label,
+.river-zoom-node.is-minor.is-active .river-zoom-node-hover-label {
+  opacity: 1;
+}
+
+.river-zoom-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.river-zoom-card {
+  position: absolute;
+  z-index: 4;
+  display: grid;
+  justify-items: start;
+  gap: 2px;
+  width: 164px;
+  max-width: calc(100% - 12px);
+  padding: 8px 11px;
+  border: 1px solid #d3c2a6;
+  border-radius: 12px;
+  background: rgba(255, 253, 248, 0.98);
+  color: var(--river-ink);
+  box-shadow: 0 10px 22px rgba(74, 61, 46, 0.14);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  pointer-events: auto;
+  /* 与 HistoryRiver.tsx 的 CARD_OFFSET=24 / CARD_STEP=96 同步。 */
+  --river-zoom-card-transform: translate(-50%, -100%)
+    translateY(calc(-24px - var(--river-card-stack, 0) * 96px));
+  transform: var(--river-zoom-card-transform);
+  transition:
+    border-color 180ms var(--river-ease),
+    box-shadow 180ms var(--river-ease);
+}
+
+.river-zoom-card.is-below {
+  --river-zoom-card-transform: translate(-50%, 0)
+    translateY(calc(24px + var(--river-card-stack, 0) * 96px));
+}
+
+/* 卡片名含 -card 会被全局通用卡片规则命中：用完整祖先链保留白卡样式，
+ * 并压过通用 :hover 的 translateY(-1px) 位移动画（否则卡片会跳位）。 */
+.history-river .river-period .river-zoom .river-zoom-viewport .river-zoom-canvas .river-zoom-layer button.river-zoom-card {
+  border: 1px solid #d3c2a6;
+  border-radius: 12px;
+  background: rgba(255, 253, 248, 0.98);
+  color: var(--river-ink);
+  box-shadow: 0 10px 22px rgba(74, 61, 46, 0.14);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  transform: var(--river-zoom-card-transform);
+  transition:
+    border-color 180ms var(--river-ease),
+    box-shadow 180ms var(--river-ease);
+}
+
+.history-river .river-period .river-zoom .river-zoom-viewport .river-zoom-canvas .river-zoom-layer button.river-zoom-card:hover {
+  border-color: #c99a68;
+  background: rgba(255, 253, 248, 0.98);
+  box-shadow: 0 12px 26px rgba(74, 61, 46, 0.16);
+  transform: var(--river-zoom-card-transform);
+}
+
+.history-river .river-period .river-zoom .river-zoom-viewport .river-zoom-canvas .river-zoom-layer button.river-zoom-card.is-active,
+.history-river .river-period .river-zoom .river-zoom-viewport .river-zoom-canvas .river-zoom-layer button.river-zoom-card.is-active:hover {
+  border-color: #b06a35;
+  box-shadow:
+    0 0 0 2px rgba(176, 106, 53, 0.16),
+    0 12px 26px rgba(74, 61, 46, 0.14);
+}
+
+.river-zoom-year {
+  color: #a08f6e;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.river-zoom-card strong {
+  display: block;
+  width: 100%;
+  color: var(--river-ink);
+  font-family: Georgia, "Noto Serif SC", "Songti SC", serif;
+  font-size: 13.5px;
+  font-weight: 700;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.river-zoom-card small {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  color: var(--river-muted);
+  font-size: 10.5px;
+  line-height: 1.45;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 故事支流：只留赭石实线弧 + 步进节点（禁止白色虚线公路标线）。 */
+.river-story-branch-halo {
+  fill: none;
+  stroke: #eddfc6;
+  stroke-width: 21;
+  stroke-linecap: round;
+  opacity: 0.78;
+  pointer-events: none;
+}
+
+.river-story-branch-water {
+  fill: none;
+  stroke: #b96e33;
+  stroke-width: 10;
+  stroke-linecap: round;
+  opacity: 1;
+  pointer-events: none;
+}
+
+.river-story-branch-label {
+  fill: #7c4319;
+  stroke: #fffdf8;
+  stroke-width: 4;
+  paint-order: stroke fill;
+  font-family: "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  font-size: 13.5px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.river-story-node {
+  cursor: pointer;
+  outline: none;
+}
+
+.river-story-node-dot {
+  transition:
+    stroke 180ms var(--river-ease),
+    stroke-width 180ms var(--river-ease),
+    filter 180ms var(--river-ease);
+}
+
+.river-story-node.is-done .river-story-node-dot {
+  fill: #cb8a52;
+  stroke: #fffaf1;
+  stroke-width: 2.2;
+}
+
+.river-story-node.is-current .river-story-node-dot {
+  fill: #8a4a1d;
+  stroke: #fffaf1;
+  stroke-width: 3;
+  filter: drop-shadow(0 0 5px rgba(138, 74, 29, 0.4));
+}
+
+.river-story-node.is-todo .river-story-node-dot {
+  fill: #fff7e9;
+  stroke: #b96e33;
+  stroke-width: 2.4;
+}
+
+.river-story-node:focus-visible .river-story-node-dot {
+  stroke: #2f554b;
+  stroke-width: 2.8;
+}
+
+.river-story-node-halo {
+  fill: rgba(185, 110, 51, 0.22);
+  stroke: rgba(185, 110, 51, 0.45);
+  stroke-width: 1.4;
+  pointer-events: none;
+}
+
+.river-story-node-label {
+  fill: #7c4319;
+  stroke: #fffdf8;
+  stroke-width: 4;
+  paint-order: stroke fill;
+  font-family: "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  font-size: 12.5px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.history-v2-walk.river-story-walk {
+  margin: 12px 0 2px;
+  padding: 13px 16px;
+}
+
+.river-story-walk .history-v2-walk-dots {
+  gap: 5px;
+}
+
+.river-story-walk .history-v2-walk-dot {
+  width: 22px;
+  transition:
+    background 180ms var(--river-ease),
+    width 180ms var(--river-ease);
+}
+
+.river-story-walk .history-v2-walk-dot.is-done {
+  background: rgba(176, 106, 53, 0.42);
+}
+
+.river-story-walk .history-v2-walk-dot.is-current {
+  width: 30px;
+  background: #b06a35;
+}
+
+.river-story-walk .history-v2-walk-nav button.river-story-walk-open {
+  border-color: var(--river-accent-border);
+  background: var(--river-accent-soft);
+}
+
+.river-legend {
+  margin-top: 14px;
+}
+
+.river-event-row.is-active .river-event-main,
+.river-event-card.is-active .river-event-main {
+  border-color: #b06a35;
+  box-shadow:
+    0 0 0 2px rgba(176, 106, 53, 0.12),
+    var(--river-shadow);
+}
+
+/* ---------- 视图切换（长河 / 星图 / 树目录） ---------- */
+.history-viewbar {
+  max-width: 1320px;
+  margin: 18px auto 0;
+}
+
+.history-view-switcher {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--river-border);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--river-card) 78%, transparent);
+  box-shadow: var(--river-shadow);
+}
+
+.history-view-switcher button {
+  min-height: 36px;
+  padding: 7px 16px;
+  border: 1px solid transparent;
+  border-radius: var(--river-radius-control);
+  background: transparent;
+  color: var(--river-muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background 200ms var(--river-ease),
+    color 200ms var(--river-ease),
+    border-color 200ms var(--river-ease);
+}
+
+.history-view-switcher button:hover {
+  background: color-mix(in srgb, var(--river-accent) 7%, transparent);
+  color: var(--river-ink);
+}
+
+.history-view-switcher button[aria-pressed="true"] {
+  border-color: var(--river-accent-border);
+  background: var(--river-accent-soft);
+  color: var(--river-accent-ink);
+  font-weight: 800;
+}
+
+/* ---------- 星图占位 ---------- */
+.history-star-placeholder {
+  max-width: 1240px;
+  margin: 26px auto 0;
+}
+
+.history-star-stage {
+  position: relative;
+  display: grid;
+  place-items: center;
+  min-height: 360px;
+  padding: 44px 24px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: var(--river-radius-card);
+  background:
+    radial-gradient(120% 120% at 18% 12%, rgba(155, 134, 196, 0.22), transparent 52%),
+    radial-gradient(90% 90% at 82% 78%, rgba(126, 180, 170, 0.18), transparent 56%),
+    linear-gradient(160deg, #1f1c2b 0%, #242132 48%, #1a1d27 100%);
+  color: #f4f1fb;
+  box-shadow: var(--river-shadow);
+  text-align: center;
+}
+
+.history-star-stage::before {
+  position: absolute;
+  inset: 0;
+  background-image:
+    radial-gradient(circle, rgba(255, 255, 255, 0.5) 0 1px, transparent 1.4px),
+    radial-gradient(circle, rgba(255, 255, 255, 0.32) 0 1px, transparent 1.6px);
+  background-position:
+    0 0,
+    46px 32px;
+  background-size:
+    96px 80px,
+    138px 116px;
+  content: "";
+  opacity: 0.42;
+  pointer-events: none;
+}
+
+.history-star-copy {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  max-width: 34em;
+}
+
+.history-star-copy span {
+  color: #c9bce6;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.18em;
+}
+
+.history-star-copy h2 {
+  margin: 0;
+  color: #fbf9ff;
+  font-family: Georgia, "Noto Serif SC", "Songti SC", serif;
+  font-size: clamp(24px, 3.4vw, 34px);
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  line-height: 1.3;
+}
+
+.history-star-copy p {
+  margin: 0;
+  color: rgba(244, 241, 251, 0.78);
+  font-size: 13px;
+  line-height: 1.8;
+}
+
+.history-star-copy button {
+  margin-top: 8px;
+  padding: 9px 18px;
+  border: 1px solid rgba(255, 255, 255, 0.26);
+  border-radius: var(--river-radius-control);
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 200ms var(--river-ease);
+}
+
+.history-star-copy button:hover {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+/* ---------- 故事走读（StoryReader 增强） ---------- */
+.history-v2-walk {
+  display: grid;
+  gap: 10px;
+  margin: 4px 0 22px;
+  padding: 16px 18px;
+  border: 1px solid var(--card-border, var(--line));
+  border-radius: 16px;
+  background: var(--card-bg, var(--panel-raised, #fff));
+  box-shadow: var(--card-shadow-soft, 0 10px 26px rgba(74, 61, 46, 0.08));
+  color: var(--text);
+}
+
+.history-v2-walk-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 18px;
+}
+
+.history-v2-walk-heading {
+  min-width: 0;
+}
+
+.history-v2-walk-heading .history-v2-kicker {
+  display: block;
+  margin-bottom: 3px;
+}
+
+.history-v2-walk-heading strong {
+  display: block;
+  color: var(--text);
+  font-family: Georgia, "Noto Serif SC", "Songti SC", serif;
+  font-size: 21px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.history-v2-walk-heading small {
+  display: block;
+  margin-top: 2px;
+  color: var(--accent-hover, var(--accent, #6f6388));
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.history-v2-walk-nav {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.history-v2-walk-nav button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 36px;
+  padding: 7px 13px;
+  border: 1px solid var(--card-border, var(--line));
+  border-radius: 10px;
+  background: var(--surface-raised, #fff);
+  color: var(--accent-hover, var(--accent, #6f6388));
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition:
+    border-color 180ms var(--motion-ease, ease),
+    background 180ms var(--motion-ease, ease);
+}
+
+.history-v2-walk-nav button:hover:not(:disabled) {
+  border-color: var(--accent-selected-border, rgba(127, 114, 156, 0.3));
+  background: var(--accent-soft, rgba(127, 114, 156, 0.12));
+}
+
+.history-v2-walk-nav button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.history-v2-walk-summary {
+  margin: 0;
+  color: var(--text-secondary, var(--muted));
+  font-size: 13px;
+  line-height: 1.75;
+}
+
+.history-v2-walk-transition {
+  margin: 0;
+  padding: 8px 10px;
+  border-left: 2px solid var(--accent, #776a93);
+  border-radius: 0 8px 8px 0;
+  background: var(--accent-soft, rgba(127, 114, 156, 0.1));
+  color: var(--text-secondary, var(--muted));
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+.history-v2-walk-dots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.history-v2-walk-dot {
+  width: 26px;
+  height: 5px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: var(--line, rgba(56, 48, 40, 0.14));
+  cursor: pointer;
+  transition:
+    background 180ms var(--motion-ease, ease),
+    width 180ms var(--motion-ease, ease);
+}
+
+.history-v2-walk-dot.is-done {
+  background: color-mix(in srgb, var(--accent, #776a93) 42%, transparent);
+}
+
+.history-v2-walk-hint {
+  color: var(--faint, #7f7871);
+  font-size: 11px;
+}
+
+.history-v2-walk-dot.is-current {
+  width: 34px;
+  background: var(--accent, #776a93);
+}
+
+.history-v2-flow li.is-active .history-v2-flow-event {
+  border-radius: 12px;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent, #776a93) 22%, transparent);
+  background: color-mix(in srgb, var(--accent, #776a93) 7%, transparent);
+}
+
+.history-v2-flow li.is-active .history-v2-flow-date {
+  color: var(--accent-hover, var(--accent, #6f6388));
+}
+
+/* 事件抽屉折叠「年代与依据」 */
+.history-v2-basis-details {
+  margin-top: 16px;
+  border: 1px solid var(--card-border, var(--line));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--panel, #fbfaf8) 72%, transparent);
+}
+
+.history-v2-basis-details summary {
+  padding: 9px 12px;
+  color: var(--accent-hover, var(--accent, #6f6388));
+  font-size: 11.5px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  cursor: pointer;
+  list-style-position: inside;
+}
+
+.history-v2-basis-details > div {
+  display: grid;
+  gap: 6px;
+  padding: 0 12px 12px;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.75;
+}
+
+.history-v2-basis-details p {
+  margin: 0;
+}
+
+.history-v2-basis-details strong {
+  color: var(--text);
+  font-weight: 700;
+}
+
+/* ---------- 响应式：手机端 390px 不溢出页面 ---------- */
+@media (max-width: 860px) {
+  .history-river {
+    padding-top: 0;
+  }
+  .history-river .river-overview .river-canvas {
+    min-width: 1240px;
+  }
+  .river-zoom-canvas {
+    min-width: 1180px;
+  }
+  .river-svg .river-label {
+    font-size: 17px;
+  }
+  .river-svg .river-branch-label {
+    font-size: 15px;
+  }
+  .river-svg .river-year {
+    font-size: 11px;
+  }
+  .river-story-grid {
+    grid-template-columns: 1fr;
+  }
+  .river-period {
+    padding: 20px 16px 24px;
+  }
+  .river-period-hero {
+    flex-direction: column;
+  }
+  .river-period-stats {
+    justify-items: start;
+    padding-left: 0;
+    padding-top: 8px;
+    border-top: 2px solid var(--accent, #776a93);
+    border-left: 0;
+  }
+  .river-period-stats strong {
+    font-size: 24px;
+  }
+  .river-zoom-head {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 3px;
+  }
+}
+
+@media (max-width: 540px) {
+  .river-hero h1 {
+    font-size: 27px;
+  }
+  .river-hero p {
+    font-size: 13px;
+  }
+  .river-section-head h2 {
+    font-size: 18px;
+  }
+  .river-period {
+    padding: 18px 12px 22px;
+  }
+  .river-segments-viewport {
+    -webkit-mask-image: linear-gradient(
+      90deg,
+      transparent 0,
+      #000 16px,
+      #000 calc(100% - 16px),
+      transparent 100%
+    );
+    mask-image: linear-gradient(
+      90deg,
+      transparent 0,
+      #000 16px,
+      #000 calc(100% - 16px),
+      transparent 100%
+    );
+  }
+  .river-legend {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .river-legend-item {
+    white-space: normal;
+  }
+  .river-zoom-card {
+    width: 152px;
+    padding: 7px 9px;
+  }
+  .river-zoom-card strong {
+    font-size: 12.5px;
+  }
+  .river-zoom-head small {
+    font-size: 11px;
+  }
+  .history-v2-walk.river-story-walk {
+    padding: 12px 10px;
+  }
+  .river-story-walk .history-v2-walk-nav button {
+    padding: 7px 9px;
+    font-size: 11.5px;
+  }
+  .river-event-main {
+    padding: 11px 11px;
+  }
+  .river-event-title-row strong {
+    font-size: 16px;
+  }
+  .river-rel-link {
+    margin-left: 28px;
+  }
+  .river-stage-more {
+    padding-left: 28px;
+  }
+  .history-view-switcher {
+    display: flex;
+    width: 100%;
+  }
+  .history-view-switcher button {
+    flex: 1 1 0;
+    padding: 7px 8px;
+  }
+  .history-star-stage {
+    min-height: 300px;
+    padding: 34px 16px;
+  }
+  .history-v2-walk {
+    padding: 14px 12px;
+  }
+  .history-v2-walk-nav button {
+    padding: 7px 10px;
+  }
+}
+
+/* ---------- 动效关闭 ---------- */
+@media (prefers-reduced-motion: reduce) {
+  .river-water-group,
+  .river-zoom-water-group,
+  .river-branch-art,
+  .river-flow,
+  .river-branch-flow,
+  .river-loading-dot {
+    animation: none;
+  }
+  .river-story-card,
+  .river-story-more svg,
+  .river-seg-glow,
+  .river-label--in,
+  .river-label--shore,
+  .river-branch-label-hit,
+  .river-branch-label,
+  .river-branch-water,
+  .river-event-main,
+  .river-rel-chip,
+  .river-toggle,
+  .river-more-button,
+  .river-zoom-node-dot,
+  .river-zoom-card,
+  .river-story-node-dot,
+  .river-story-walk .history-v2-walk-dot,
+  .history-view-switcher button,
+  .history-star-copy button,
+  .history-v2-walk-nav button,
+  .history-v2-walk-dot {
+    transition: none;
+  }
+  .river-story-card:hover,
+  .river-event-main:hover {
+    transform: none;
+  }
+}

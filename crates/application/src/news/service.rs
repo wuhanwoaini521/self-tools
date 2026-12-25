@@ -12,13 +12,16 @@
 use std::sync::Arc;
 
 use devtoolbox_core::feed::FetchedFeed;
-use devtoolbox_core::news::{NewsArticle, NewsCategory, NewsSource};
+use devtoolbox_core::news::{NewsArticle, NewsCategory, NewsSort, NewsSource};
 
 use crate::feed::FeedFetcherPort;
+use crate::news::analysis::NewsAnalysisService;
+use crate::news::brief::{BriefConfig, NewsBrief, resolve_brief_date, select_brief};
 use crate::news::ports::{
     NewsError, NewsIngestPort, NewsPort, NewsRefreshFailure, NewsRefreshReport, NewsRepositoryPort,
     NewsSourceHealth, NewsSourcesView,
 };
+use crate::time::now_unix;
 
 /// 关键词 / 分类查询的 limit 上限（防模型或前端传 1e9）。
 const MAX_LIMIT: i64 = 200;
@@ -55,6 +58,87 @@ impl NewsService {
             .map_err(store_failure)?
             .map(|_| ())
             .ok_or(NewsError::SourceNotFound(source_id))
+    }
+
+    /// 按排序取最新（`sort=time|score`）。
+    pub fn latest_sorted(&self, limit: i64, sort: NewsSort) -> Result<Vec<NewsArticle>, NewsError> {
+        self.repository
+            .latest_sorted(clamp(limit), sort)
+            .map_err(store_failure)
+    }
+
+    /// 按分类 + 排序取最新。
+    pub fn by_category_sorted(
+        &self,
+        category: NewsCategory,
+        limit: i64,
+        sort: NewsSort,
+    ) -> Result<Vec<NewsArticle>, NewsError> {
+        self.repository
+            .latest_by_category_sorted(category, clamp(limit), sort)
+            .map_err(store_failure)
+    }
+
+    /// 按源 + 排序取最新（未知源受控失败）。
+    pub fn by_source_sorted(
+        &self,
+        source_id: i64,
+        limit: i64,
+        sort: NewsSort,
+    ) -> Result<Vec<NewsArticle>, NewsError> {
+        self.ensure_source(source_id)?;
+        self.repository
+            .latest_by_source_sorted(source_id, clamp(limit), sort)
+            .map_err(store_failure)
+    }
+
+    /// 收藏列表 + 排序。
+    pub fn starred_sorted(
+        &self,
+        limit: i64,
+        sort: NewsSort,
+    ) -> Result<Vec<NewsArticle>, NewsError> {
+        self.repository
+            .starred_articles_sorted(clamp(limit), sort)
+            .map_err(store_failure)
+    }
+
+    /// 每日简报：按 UTC 日期选分类 Top（默认今天；支持回看历史日期）。
+    ///
+    /// 日期口径见 `news::brief`：`published_at` 为主，缺失回退 `analyzed_at`。
+    pub fn brief(&self, date: Option<&str>) -> Result<NewsBrief, NewsError> {
+        let now = now_unix();
+        let (date, start, end) = resolve_brief_date(date, now).map_err(NewsError::InvalidDate)?;
+        let articles = self
+            .repository
+            .articles_for_brief(start, end, crate::news::brief::BRIEF_CANDIDATE_LIMIT)
+            .map_err(store_failure)?;
+        let sources = self.repository.list_sources().map_err(store_failure)?;
+        let categories: std::collections::HashMap<i64, NewsCategory> = sources
+            .into_iter()
+            .map(|source| (source.id, source.category))
+            .collect();
+        let candidates: Vec<(NewsCategory, NewsArticle)> = articles
+            .into_iter()
+            .filter_map(|article| {
+                categories
+                    .get(&article.source_id)
+                    .copied()
+                    .map(|category| (category, article))
+            })
+            .collect();
+        let config = BriefConfig::default();
+        let selection = select_brief(candidates, &config);
+        Ok(NewsBrief {
+            date,
+            generated_at: now,
+            threshold: config.threshold,
+            total_limit: config.total_limit,
+            per_category_limit: config.per_category_limit,
+            relaxed: selection.relaxed,
+            total: selection.total,
+            sections: selection.sections,
+        })
     }
 }
 
@@ -157,12 +241,51 @@ impl NewsPort for NewsService {
 pub struct NewsIngestService<F: FeedFetcherPort> {
     service: Arc<NewsService>,
     fetcher: F,
+    /// 抓取入库后的异步 AI 评分触发（未装配时保持纯抓取，不阻塞刷新）。
+    analysis: Option<Arc<NewsAnalysisService>>,
 }
 
 impl<F: FeedFetcherPort> NewsIngestService<F> {
     #[must_use]
     pub fn new(service: Arc<NewsService>, fetcher: F) -> Self {
-        Self { service, fetcher }
+        Self {
+            service,
+            fetcher,
+            analysis: None,
+        }
+    }
+
+    /// 装配 ingest 后的后台评分（AppCore 组合根使用）。
+    #[must_use]
+    pub fn with_analysis(mut self, analysis: Arc<NewsAnalysisService>) -> Self {
+        self.analysis = Some(analysis);
+        self
+    }
+
+    /// 有新增文章且 AI 已配置时，异步触发一批增量评分（不阻塞/不影响抓取结果）。
+    fn trigger_background_analysis(&self, new_articles: usize) {
+        if new_articles == 0 {
+            return;
+        }
+        let Some(analysis) = &self.analysis else {
+            return;
+        };
+        if !analysis.is_configured() {
+            return;
+        }
+        let analysis = Arc::clone(analysis);
+        tokio::spawn(async move {
+            match analysis.analyze_pending(None).await {
+                Ok(report) if report.failed > 0 => {
+                    eprintln!(
+                        "[news] background analysis: analyzed={} failed={}",
+                        report.analyzed, report.failed
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => eprintln!("[news] background analysis failed: {error}"),
+            }
+        });
     }
 
     /// 按 URL 归一化判断（`validate` 交给调用方；这里只做 scheme 检查，
@@ -223,6 +346,7 @@ impl<F: FeedFetcherPort> NewsIngestPort for NewsIngestService<F> {
                 }
             }
         }
+        self.trigger_background_analysis(report.new_articles);
         Ok(report)
     }
 
@@ -256,7 +380,8 @@ impl<F: FeedFetcherPort> NewsIngestPort for NewsIngestService<F> {
                 fetched.site_url.as_deref(),
             )
             .map_err(store_failure)?;
-        self.service
+        let inserted = self
+            .service
             .repository
             .insert_articles(source_id, &fetched.entries)
             .map_err(store_failure)?;
@@ -265,10 +390,13 @@ impl<F: FeedFetcherPort> NewsIngestPort for NewsIngestService<F> {
             .set_source_health(source_id, None)
             .map_err(store_failure)?;
 
-        self.service
+        let source = self
+            .service
             .repository
             .source_by_id(source_id)
             .map_err(store_failure)?
-            .ok_or_else(|| NewsError::Store("news source missing after insert".into()))
+            .ok_or_else(|| NewsError::Store("news source missing after insert".into()))?;
+        self.trigger_background_analysis(inserted);
+        Ok(source)
     }
 }

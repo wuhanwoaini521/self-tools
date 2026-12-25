@@ -200,11 +200,67 @@ impl SourceHealth {
 /// 周更源（阮一峰）也在此之内。超过 10 天基本等于「源死了但还在返回 200」。
 pub const SOURCE_STALE_AFTER_DAYS: i64 = 10;
 
+/// 文章排序方式（headlines `sort` 参数）。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NewsSort {
+    /// 按发布时间倒序（默认）。
+    #[default]
+    Time,
+    /// 已评分按分数降序；未评分排后按时间倒序。
+    Score,
+}
+
+impl NewsSort {
+    #[must_use]
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "time" | "published" | "published_at" => Some(Self::Time),
+            "score" => Some(Self::Score),
+            _ => None,
+        }
+    }
+}
+
+/// AI 分析状态（增量评分/失败不阻塞/简报展示共用）。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NewsAnalysisStatus {
+    /// 尚未分析（新入库文章默认值，也兼容旧库迁移后的行）。
+    #[default]
+    Pending,
+    /// 已成功分析：`score` / `reason` / `one_liner` / `tags` 有效。
+    Analyzed,
+    /// 分析失败（连接/解析重试后仍失败）：保留空评分，不阻塞其它文章，也不重复评。
+    Failed,
+}
+
+impl NewsAnalysisStatus {
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Analyzed => "analyzed",
+            Self::Failed => "failed",
+        }
+    }
+
+    #[must_use]
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw {
+            "pending" => Some(Self::Pending),
+            "analyzed" => Some(Self::Analyzed),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
 /// 新闻文章行（`news_articles` 表；`source_name` 冗余便于列表直接展示）。
 ///
 /// 与 `core::rss::ArticleRow`（`RssEntry`）是**平行类型**，不是同一类型的别名 ——
 /// 两者未来会长出不同字段（News 会有 Topic / 多来源对照 / 事件聚合）。
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NewsArticle {
     pub id: i64,
     pub source_id: i64,
@@ -219,6 +275,18 @@ pub struct NewsArticle {
     pub summary: Option<String>,
     pub is_read: bool,
     pub starred: bool,
+    /// AI 评分（0–10，可空；未分析/分析失败为 `None`）。
+    pub score: Option<f64>,
+    /// AI 一句话评分理由。
+    pub reason: Option<String>,
+    /// AI 一句话摘要（简报与列表用）。
+    pub one_liner: Option<String>,
+    /// AI 标签（规范化后去重；失败/未分析为空）。
+    pub tags: Vec<String>,
+    /// 分析完成（或失败落库）时间（Unix 秒）。
+    pub analyzed_at: Option<i64>,
+    /// 分析状态（增量评分只取 `Pending`）。
+    pub analysis_status: NewsAnalysisStatus,
 }
 
 /// 一个推荐新闻源（**系统 seed / 候选**，不是用户 RSS 订阅）。

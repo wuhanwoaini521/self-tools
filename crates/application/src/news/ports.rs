@@ -10,11 +10,12 @@
 //! 类型契约在 `devtoolbox_core::news`；这里只做 re-export 便于组合根引用。
 
 use devtoolbox_core::feed::FetchedEntry;
-use devtoolbox_core::news::{NewsArticle, NewsCategory, NewsSource};
+use devtoolbox_core::news::{NewsArticle, NewsCategory, NewsSort, NewsSource};
 
+use crate::news::analysis::NewsAnalysisResult;
 pub use devtoolbox_core::news::{
-    NewsArticle as Article, NewsCategory as Category, NewsSource as Source, NewsSourceType,
-    RecommendedSource, recommended_sources,
+    NewsAnalysisStatus, NewsArticle as Article, NewsCategory as Category, NewsSource as Source,
+    NewsSourceType, RecommendedSource, recommended_sources,
 };
 
 /// News 源健康态总览（未配置任何源时的降级依据）。
@@ -41,6 +42,9 @@ pub enum NewsError {
     /// 抓取失败（网络 / 解析）。
     #[error("news fetch failed: {0}")]
     Fetch(String),
+    /// 请求日期非法（简报 `date` 必须是 YYYY-MM-DD）。
+    #[error("invalid news brief date: {0}")]
+    InvalidDate(String),
 }
 
 impl NewsError {
@@ -50,7 +54,7 @@ impl NewsError {
         match self {
             Self::SourceNotFound(_) => NewsErrorKind::SourceNotFound,
             Self::ArticleNotFound(_) => NewsErrorKind::ArticleNotFound,
-            Self::Store(_) => NewsErrorKind::Store,
+            Self::Store(_) | Self::InvalidDate(_) => NewsErrorKind::Store,
             Self::Fetch(_) => NewsErrorKind::Fetch,
         }
     }
@@ -131,6 +135,107 @@ pub trait NewsRepositoryPort: Send + Sync {
     fn toggle_star(&self, article_id: i64) -> Result<bool, String>;
     fn mark_read(&self, article_id: i64) -> Result<(), String>;
     fn unread_total(&self) -> Result<i64, String>;
+
+    // ---- AI 评分 / 每日简报（新能力；默认实现让纯读适配器继续编译） ----
+
+    /// 按排序（time/score）取最新；默认实现退化到内存排序，真实存储用 SQL 优化。
+    fn latest_sorted(&self, limit: i64, sort: NewsSort) -> Result<Vec<NewsArticle>, String> {
+        if sort == NewsSort::Time {
+            return self.latest(limit);
+        }
+        let mut rows = self.query_articles(None, None, i64::MAX)?;
+        crate::news::sort::sort_articles(&mut rows, sort);
+        rows.truncate(limit.max(0) as usize);
+        Ok(rows)
+    }
+
+    fn latest_by_category_sorted(
+        &self,
+        category: NewsCategory,
+        limit: i64,
+        sort: NewsSort,
+    ) -> Result<Vec<NewsArticle>, String> {
+        if sort == NewsSort::Time {
+            return self.latest_by_category(category, limit);
+        }
+        let source_ids: Vec<i64> = self
+            .list_sources()?
+            .into_iter()
+            .filter(|source| source.category == category)
+            .map(|source| source.id)
+            .collect();
+        let mut rows: Vec<NewsArticle> = self
+            .query_articles(None, None, i64::MAX)?
+            .into_iter()
+            .filter(|article| source_ids.contains(&article.source_id))
+            .collect();
+        crate::news::sort::sort_articles(&mut rows, sort);
+        rows.truncate(limit.max(0) as usize);
+        Ok(rows)
+    }
+
+    fn latest_by_source_sorted(
+        &self,
+        source_id: i64,
+        limit: i64,
+        sort: NewsSort,
+    ) -> Result<Vec<NewsArticle>, String> {
+        if sort == NewsSort::Time {
+            return self.latest_by_source(source_id, limit);
+        }
+        let mut rows = self.query_articles(None, Some(source_id), i64::MAX)?;
+        crate::news::sort::sort_articles(&mut rows, sort);
+        rows.truncate(limit.max(0) as usize);
+        Ok(rows)
+    }
+
+    fn starred_articles_sorted(
+        &self,
+        limit: i64,
+        sort: NewsSort,
+    ) -> Result<Vec<NewsArticle>, String> {
+        if sort == NewsSort::Time {
+            return self.starred_articles(limit);
+        }
+        let mut rows = self.starred_articles(i64::MAX)?;
+        crate::news::sort::sort_articles(&mut rows, sort);
+        rows.truncate(limit.max(0) as usize);
+        Ok(rows)
+    }
+
+    /// 待 AI 分析的增量文章（只取 `analysis_status = pending`）。
+    fn pending_analysis_articles(&self, _limit: i64) -> Result<Vec<NewsArticle>, String> {
+        Err("news analysis is not supported by this repository".to_string())
+    }
+
+    /// 写入成功分析结果。
+    fn save_article_analysis(
+        &self,
+        _article_id: i64,
+        _result: &NewsAnalysisResult,
+        _analyzed_at: i64,
+    ) -> Result<(), String> {
+        Err("news analysis is not supported by this repository".to_string())
+    }
+
+    /// 标记分析失败（评分字段清空、状态 failed）。
+    fn mark_article_analysis_failed(
+        &self,
+        _article_id: i64,
+        _analyzed_at: i64,
+    ) -> Result<(), String> {
+        Err("news analysis is not supported by this repository".to_string())
+    }
+
+    /// 简报候选：`COALESCE(published_at, analyzed_at)` 落在 `[start, end)`。
+    fn articles_for_brief(
+        &self,
+        _start: i64,
+        _end: i64,
+        _limit: i64,
+    ) -> Result<Vec<NewsArticle>, String> {
+        Err("news brief is not supported by this repository".to_string())
+    }
 }
 
 // ---------------------------------------------------------------------------

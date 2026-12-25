@@ -67,6 +67,7 @@ pub fn router(
     geography: Arc<devtoolbox_application::geography::GeographyService>,
     news: Arc<devtoolbox_application::news::NewsService>,
     news_ingest: Arc<dyn devtoolbox_application::news::NewsIngestPort>,
+    news_analysis: Arc<devtoolbox_application::news::NewsAnalysisService>,
     // 学习板用例服务（与桌面端命令共用；数据在 config/study_boards.db）。
     study_board: Arc<devtoolbox_application::study_board::StudyBoardService>,
     // 跟读发音评分（V13 W2）：目标句由服务端查库，没有转写就没有分数。
@@ -600,6 +601,8 @@ pub fn router(
         .route("/api/v1/news/sources", get(crate::news_api::sources))
         // 网页端此前没有刷新入口（只有 Tauri 命令）—— 补上，与桌面端同一个用例。
         .route("/api/v1/news/refresh", post(crate::news_api::refresh))
+        .route("/api/v1/news/analyze", post(crate::news_api::analyze))
+        .route("/api/v1/news/brief", get(crate::news_api::brief))
         .route("/api/v1/news/headlines", get(crate::news_api::headlines))
         .route("/api/v1/news/search", get(crate::news_api::search))
         .route("/api/v1/news/starred", get(crate::news_api::starred))
@@ -748,6 +751,7 @@ pub fn router(
         .layer(axum::Extension(data_paths))
         .layer(axum::Extension(import_tracker))
         .layer(axum::Extension(Arc::clone(&news_ingest)))
+        .layer(axum::Extension(Arc::clone(&news_analysis)))
         .layer(axum::Extension(study_board))
         .layer(axum::Extension(speaking))
         .layer(axum::Extension(mining))
@@ -1313,6 +1317,7 @@ mod tests {
                 Arc::clone(&learning_os),
             ),
         );
+        let (news_service, news_analysis) = news_service_and_analysis();
         router(
             service,
             learning,
@@ -1335,15 +1340,16 @@ mod tests {
             None,
             learning_os,
             geography,
-            news_service(),
+            Arc::clone(&news_service),
             // 泛型参数直传具体类型：FeedFetcherPort 用 `-> impl Future` 声明，
             // 不是 dyn 兼容的。
             Arc::new(devtoolbox_application::news::NewsIngestService::new(
-                news_service(),
+                Arc::clone(&news_service),
                 devtoolbox_infrastructure::FeedFetcherAdapter::new(
                     devtoolbox_infrastructure::feed_fetcher::feed_client().expect("http client"),
                 ),
             )) as Arc<dyn devtoolbox_application::news::NewsIngestPort>,
+            news_analysis,
             Arc::clone(&test_core().study_board),
             Arc::clone(&test_core().speaking),
             Arc::clone(&test_core().mining),
@@ -1369,19 +1375,43 @@ mod tests {
     /// 之前所有用例共用同一个 `self-tools-test-news-{pid}.db`：测试是并行的，
     /// 多个 `NewsRepository::open` 会互相抢写锁，报 `database is locked`
     /// （踩过一次：给 news 库加了启动期迁移写入后，稳定的测试开始随机失败）。
-    fn news_service() -> Arc<devtoolbox_application::news::NewsService> {
+    fn news_service_and_analysis() -> (
+        Arc<devtoolbox_application::news::NewsService>,
+        Arc<devtoolbox_application::news::NewsAnalysisService>,
+    ) {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Arc::new(devtoolbox_application::news::NewsService::new(Arc::new(
-            devtoolbox_infrastructure::NewsRepositoryAdapter::new(Arc::new(
-                parking_lot::Mutex::new(
+        let repository: Arc<dyn devtoolbox_application::news::NewsRepositoryPort> =
+            Arc::new(devtoolbox_infrastructure::NewsRepositoryAdapter::new(
+                Arc::new(parking_lot::Mutex::new(
                     devtoolbox_infrastructure::NewsRepository::open(std::env::temp_dir().join(
                         format!("self-tools-test-news-{}-{seq}.db", std::process::id()),
                     ))
                     .expect("news store"),
-                ),
-            )),
-        )))
+                )),
+            ));
+        let service = Arc::new(devtoolbox_application::news::NewsService::new(Arc::clone(
+            &repository,
+        )));
+        let rubrics =
+            devtoolbox_application::news::NewsRubricStore::new(std::env::temp_dir().join(format!(
+                "self-tools-test-news-rubrics-{}-{seq}",
+                std::process::id()
+            )));
+        let _ = rubrics.ensure_defaults();
+        let settings_loader: devtoolbox_runtime::history_enrichment::SettingsLoader =
+            Arc::new(|| Ok(devtoolbox_core::settings::AppSettings::default()));
+        let llm = Arc::new(devtoolbox_runtime::news_analysis::NewsLlmAdapter::new(
+            reqwest::Client::new(),
+            settings_loader,
+        ));
+        let analysis = Arc::new(devtoolbox_application::news::NewsAnalysisService::new(
+            repository,
+            llm,
+            rubrics,
+            devtoolbox_application::news::NewsAnalysisConfig::default(),
+        ));
+        (service, analysis)
     }
 
     /// 设置测试替身（不碰磁盘）。
@@ -3560,5 +3590,41 @@ mod tests {
 
         let (_, missing_document) = request(&app, "/api/v1/documents/no-such-document").await;
         assert_eq!(missing_document["code"], "documents_error");
+    }
+
+    #[tokio::test]
+    async fn news_analyze_reports_not_configured_without_crashing() {
+        let app = test_router(false);
+        let (status, body) = post_json(&app, "/api/v1/news/analyze", &serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "not_configured");
+        assert_eq!(body["configured"], false);
+        assert_eq!(body["analyzed"], 0);
+    }
+
+    #[tokio::test]
+    async fn news_brief_validates_date_and_includes_five_sections() {
+        let app = test_router(false);
+        let (status, body) = get_query(&app, "/api/v1/news/brief?date=2024-02-29").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["date"], "2024-02-29");
+        assert_eq!(body["sections"].as_array().expect("sections").len(), 5);
+        assert_eq!(body["total"], 0);
+
+        let (status, body) = get_query(&app, "/api/v1/news/brief?date=2024-02-30").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], "news_invalid_date");
+    }
+
+    #[tokio::test]
+    async fn news_headlines_accepts_score_sort_and_rejects_unknown_sort() {
+        let app = test_router(false);
+        let (status, body) = get_query(&app, "/api/v1/news/headlines?sort=score").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.is_array(), "{body}");
+
+        let (status, body) = get_query(&app, "/api/v1/news/headlines?sort=random").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], "invalid");
     }
 }

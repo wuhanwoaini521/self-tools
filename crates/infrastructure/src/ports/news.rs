@@ -5,11 +5,12 @@
 
 use std::sync::Arc;
 
+use devtoolbox_application::news::analysis::NewsAnalysisResult;
 use devtoolbox_application::news::ports::NewsRepositoryPort;
 use parking_lot::Mutex;
 
 use crate::news_store::NewsRepository;
-use devtoolbox_core::news::{NewsArticle, NewsCategory, NewsSource};
+use devtoolbox_core::news::{NewsArticle, NewsCategory, NewsSort, NewsSource};
 
 /// 把 `NewsRepository`（`config/news.db`）包装成 application 的 News 持久化端口。
 ///
@@ -136,6 +137,82 @@ impl NewsRepositoryPort for NewsRepositoryAdapter {
     fn unread_total(&self) -> Result<i64, String> {
         self.lock()
             .unread_total()
+            .map_err(|error| error.to_string())
+    }
+
+    fn latest_sorted(&self, limit: i64, sort: NewsSort) -> Result<Vec<NewsArticle>, String> {
+        self.lock()
+            .latest_sorted(limit, sort)
+            .map_err(|error| error.to_string())
+    }
+
+    fn latest_by_category_sorted(
+        &self,
+        category: NewsCategory,
+        limit: i64,
+        sort: NewsSort,
+    ) -> Result<Vec<NewsArticle>, String> {
+        self.lock()
+            .latest_by_category_sorted(category, limit, sort)
+            .map_err(|error| error.to_string())
+    }
+
+    fn latest_by_source_sorted(
+        &self,
+        source_id: i64,
+        limit: i64,
+        sort: NewsSort,
+    ) -> Result<Vec<NewsArticle>, String> {
+        self.lock()
+            .latest_by_source_sorted(source_id, limit, sort)
+            .map_err(|error| error.to_string())
+    }
+
+    fn starred_articles_sorted(
+        &self,
+        limit: i64,
+        sort: NewsSort,
+    ) -> Result<Vec<NewsArticle>, String> {
+        self.lock()
+            .starred_articles_sorted(limit, sort)
+            .map_err(|error| error.to_string())
+    }
+
+    fn pending_analysis_articles(&self, limit: i64) -> Result<Vec<NewsArticle>, String> {
+        self.lock()
+            .pending_analysis_articles(limit)
+            .map_err(|error| error.to_string())
+    }
+
+    fn save_article_analysis(
+        &self,
+        article_id: i64,
+        result: &NewsAnalysisResult,
+        analyzed_at: i64,
+    ) -> Result<(), String> {
+        self.lock()
+            .save_article_analysis(article_id, result, analyzed_at)
+            .map_err(|error| error.to_string())
+    }
+
+    fn mark_article_analysis_failed(
+        &self,
+        article_id: i64,
+        analyzed_at: i64,
+    ) -> Result<(), String> {
+        self.lock()
+            .mark_article_analysis_failed(article_id, analyzed_at)
+            .map_err(|error| error.to_string())
+    }
+
+    fn articles_for_brief(
+        &self,
+        start: i64,
+        end: i64,
+        limit: i64,
+    ) -> Result<Vec<NewsArticle>, String> {
+        self.lock()
+            .articles_for_brief(start, end, limit)
             .map_err(|error| error.to_string())
     }
 }

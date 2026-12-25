@@ -568,9 +568,10 @@ function TurningPoints({
                 <span className="history-v2-turning-year">
                   {yearText(event.start_year)}
                 </span>
-                <span className="history-v2-turning-marker" aria-hidden="true">
-                  ◆
-                </span>
+                <span
+                  className="history-v2-turning-marker"
+                  aria-hidden="true"
+                />
                 <span className="history-v2-turning-copy">
                   <span className="history-v2-turning-name">
                     {event.name_zh_cn}
@@ -590,6 +591,7 @@ function TurningPoints({
                     const name = link.target_event_name || "关联事件";
                     return (
                       <span
+                        className="history-v2-turning-link"
                         key={`${link.source_event_id}-${link.target_event_id}-${link.relation_type}`}
                       >
                         <em>↓ {chainVerb(link.relation_type)}</em>

@@ -11,21 +11,37 @@ import { DEFAULT_THEME_ID, registerTheme, type ThemeDefinition } from "./ThemeMa
  */
 
 const pixelLightEditor = EditorView.theme({}, { dark: false });
+const auroraGlassLightEditor = EditorView.theme({}, { dark: false });
 const warmEditorialLightEditor = EditorView.theme({}, { dark: false });
 const warmEditorialDarkEditor = EditorView.theme({}, { dark: true });
 const nordDarkEditor = EditorView.theme({}, { dark: true });
 const catppuccinDarkEditor = EditorView.theme({}, { dark: true });
 
 /**
- * 默认主题 = Self Tools。
+ * 默认主题 = Aurora Glass（第三版 · 白天模式）。
  *
- * 暖石色画布、墨色正文、墨绿强调。保留 id="default" 以兼容历史 settings.json，
- * data-theme 仍指向 `:root[data-theme="pencil"]`（主题 ID 与选择行为不变）。
+ * 柔白/浅暖灰画布、玻璃后低饱和粉彩柔光与深灰文字。保留 id="default" 以兼容历史
+ * settings.json；data-theme 指向独立的 `:root[data-theme="aurora-glass"]` 作用域。
  */
 const defaultTheme: ThemeDefinition = {
   id: DEFAULT_THEME_ID,
-  name: "Self Tools",
-  description: "暖石色画布、墨色排版与墨绿重点，给学习和资讯用的安静工作台。",
+  name: "Aurora Glass",
+  description: "柔白暖灰画布、玻璃后淡紫薄荷柔光与深灰排版，通透克制的白天工作台。",
+  appearance: "light",
+  dataTheme: "aurora-glass",
+  editorTheme: auroraGlassLightEditor,
+  previewColors: ["#f4f2ee", "#fbfaf8", "#776a93"],
+};
+
+/**
+ * 经典主题 = Self Tools Classic。
+ *
+ * 保留旧版暖石纸面、墨色排版与墨绿强调，作为可一键切换的浅色选项。
+ */
+const pencilClassicTheme: ThemeDefinition = {
+  id: "pencil-classic",
+  name: "Self Tools Classic",
+  description: "暖石色纸面、墨色排版与墨绿重点，给学习和资讯用的安静工作台。",
   appearance: "light",
   dataTheme: "pencil",
   editorTheme: pixelLightEditor,
@@ -75,6 +91,7 @@ const catppuccinTheme: ThemeDefinition = {
 /** 注册即出现在界面风格选择器,未来主题(如 Nord / Paper)按同样方式追加 */
 export const builtinThemes: ThemeDefinition[] = [
   defaultTheme,
+  pencilClassicTheme,
   warmEditorial,
   warmEditorialDark,
   nordTheme,

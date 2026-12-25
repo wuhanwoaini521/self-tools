@@ -653,6 +653,26 @@
     color: var(--muted);
   }
 
+  /* 新闻一期：AI 评分按钮带文字，手机端不能被固定 40px 挤没。 */
+  .app-shell .app-content .news-header-actions button.news-analyze-button {
+    display: inline-flex;
+    width: auto;
+    min-width: 72px;
+    padding: 0 10px;
+    gap: 5px;
+    border-color: color-mix(in srgb, var(--accent) 26%, var(--line));
+    background: var(--accent-soft);
+    color: var(--accent-hover);
+    font-size: 12px;
+    font-weight: 650;
+    white-space: nowrap;
+  }
+
+  .app-shell .app-content .news-tabs button {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
   .app-shell .app-content .news-degraded {
     border: 1px solid var(--line);
     border-radius: 12px;

@@ -25,7 +25,6 @@ import {
 import { openExternalUrl } from "../../platform";
 import type { AppContextPayload } from "../ai/aiTypes";
 import type {
-  NewsArticle,
   NewsOverview,
   NewsSource,
   NewsSourceHealth,
@@ -33,8 +32,16 @@ import type {
 } from "../../types";
 import { errorMessage, formatDateTime, formatRelativeTime } from "../../utils";
 import { newsClient } from "./newsClient";
+import type { NewsAnalyzeReport, NewsArticleWithAnalysis, NewsBrief } from "./newsClient";
 import { learningClient } from "../learning/learningClient";
 import { prepareRssContent, stripRssHtml, summarySnippet } from "./newsContent";
+import {
+  briefDateShortLabel,
+  formatNewsScore,
+  newsScoreTone,
+  recentUtcDates,
+  type NewsSort,
+} from "./newsView";
 
 /** 源健康度标签（与后端 `SourceHealth` 的 snake_case 对齐）。 */
 const HEALTH_LABELS: Record<NewsSourceHealth, string> = {
@@ -52,8 +59,44 @@ function describeStale(source: NewsSource): string {
   return "从未抓到过内容";
 }
 
-/** 栏目：今日 / 稍后读 / 订阅源。 */
-type NewsTab = "today" | "starred" | "sources";
+/** 栏目：今日 / 每日简报 / 稍后读 / 订阅源。 */
+type NewsTab = "today" | "brief" | "starred" | "sources";
+
+/** 分数锚点：大号等宽数字 + 语义色（>=8 绿 / 5–7 中性 / <5 弱化 / 未评分占位）。 */
+function ScoreAnchor({
+  score,
+  analysisStatus,
+  large = false,
+}: {
+  score: number | null | undefined;
+  analysisStatus?: string;
+  large?: boolean;
+}) {
+  const tone = newsScoreTone(score);
+  const label =
+    tone === "pending"
+      ? analysisStatus === "failed"
+        ? "AI 评分失败，暂无评分"
+        : "待 AI 评分"
+      : `AI 评分 ${formatNewsScore(score)} 分`;
+  return (
+    <span
+      className={`news-score score-${tone}${large ? " is-large" : ""}`}
+      data-tone={tone}
+      title={label}
+      aria-label={label}
+    >
+      {tone === "pending" ? (
+        <span className="news-score-pending">待评</span>
+      ) : (
+        <>
+          <span className="news-score-value">{formatNewsScore(score)}</span>
+          <span className="news-score-unit">分</span>
+        </>
+      )}
+    </span>
+  );
+}
 
 /** 分类（与后端 `NewsCategory` 对齐；添加新闻源时写入 `news_sources.category`）。 */
 const CATEGORY_LABELS: Record<string, string> = {
@@ -87,8 +130,18 @@ export function NewsPage({
 }: NewsPageProps) {
   const [tab, setTab] = useState<NewsTab>("today");
   const [overview, setOverview] = useState<NewsOverview | null>(null);
-  const [stories, setStories] = useState<NewsArticle[]>([]);
-  const [selected, setSelected] = useState<NewsArticle | null>(null);
+  const [stories, setStories] = useState<NewsArticleWithAnalysis[]>([]);
+  const [selected, setSelected] = useState<NewsArticleWithAnalysis | null>(null);
+  const [sort, setSort] = useState<NewsSort>("score");
+  const [analyzing, setAnalyzing] = useState(false);
+  const [analyzeReport, setAnalyzeReport] = useState<NewsAnalyzeReport | null>(null);
+  const [analyzeError, setAnalyzeError] = useState<string | null>(null);
+  const [recentDates] = useState<string[]>(() => recentUtcDates(7));
+  const [briefDate, setBriefDate] = useState<string>(() => recentUtcDates(1)[0]);
+  const [brief, setBrief] = useState<NewsBrief | null>(null);
+  const [briefLoading, setBriefLoading] = useState(false);
+  const briefRequestRef = useRef(0);
+  const analyzeInFlightRef = useRef(false);
   const [sourceFilter, setSourceFilter] = useState<number | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [searching, setSearching] = useState(false);
@@ -178,6 +231,7 @@ export function NewsPage({
   }, [onUnreadChanged, setNotice]);
 
   const loadStories = useCallback(async () => {
+    if (tab === "brief") return;
     try {
       if (tab === "starred") {
         setStories(await newsClient.starred(100));
@@ -186,12 +240,78 @@ export function NewsPage({
       } else if (tab === "sources") {
         setStories([]);
       } else {
-        setStories(await newsClient.headlines(null, sourceFilter, null, 100));
+        setStories(
+          await newsClient.headlines(
+            sourceFilter !== null ? "by_source" : null,
+            sourceFilter,
+            null,
+            100,
+            sort,
+          ),
+        );
       }
     } catch (error) {
       setNotice(errorMessage(error));
     }
-  }, [tab, sourceFilter, searchQuery, setNotice]);
+  }, [tab, sourceFilter, searchQuery, sort, setNotice]);
+
+  const loadBrief = useCallback(
+    async (date: string) => {
+      const requestId = briefRequestRef.current + 1;
+      briefRequestRef.current = requestId;
+      setBriefLoading(true);
+      try {
+        const result = await newsClient.brief(date);
+        if (briefRequestRef.current === requestId) setBrief(result);
+      } catch (error) {
+        if (briefRequestRef.current === requestId) {
+          setBrief(null);
+          setNotice(errorMessage(error));
+        }
+      } finally {
+        if (briefRequestRef.current === requestId) setBriefLoading(false);
+      }
+    },
+    [setNotice],
+  );
+
+  useEffect(() => {
+    if (!active || tab !== "brief") return;
+    void loadBrief(briefDate);
+  }, [active, tab, briefDate, loadBrief]);
+
+  /** 触发一批 AI 评分：评分中禁用按钮防重复；结束后刷新列表与当前简报。 */
+  const analyzeNews = useCallback(async () => {
+    if (analyzing || analyzeInFlightRef.current) return;
+    analyzeInFlightRef.current = true;
+    setAnalyzing(true);
+    setAnalyzeError(null);
+    setAnalyzeReport(null);
+    try {
+      const report = await newsClient.analyze();
+      setAnalyzeReport(report);
+      if (report.status === "not_configured") {
+        setNotice(report.message || "AI 未配置：请在设置 → AI 中填写 base_url 与 model");
+      } else if (report.status === "busy") {
+        setNotice(report.message || "已有 AI 评分批次正在运行");
+      } else if (report.status === "idle") {
+        setNotice(report.message || "没有待分析的新闻");
+      } else if (report.failed > 0) {
+        setNotice(`AI 评分完成：已评 ${report.analyzed} 条，失败 ${report.failed} 条`);
+      } else {
+        setNotice(`AI 评分完成：已评 ${report.analyzed} 条`);
+      }
+      await loadStories();
+      if (tab === "brief") await loadBrief(briefDate);
+    } catch (error) {
+      const message = errorMessage(error);
+      setAnalyzeError(message);
+      setNotice(message);
+    } finally {
+      analyzeInFlightRef.current = false;
+      setAnalyzing(false);
+    }
+  }, [analyzing, briefDate, loadBrief, loadStories, setNotice, tab]);
 
   const autoRefreshedRef = useRef(false);
 
@@ -204,13 +324,17 @@ export function NewsPage({
         setNotice(`刷新完成，${report.failures.length} 个源失败`);
       }
       refreshNonce.current += 1;
-      await Promise.all([loadOverview(), loadStories()]);
+      await Promise.all([
+        loadOverview(),
+        loadStories(),
+        tab === "brief" ? loadBrief(briefDate) : Promise.resolve(),
+      ]);
     } catch (error) {
       setNotice(errorMessage(error));
     } finally {
       setRefreshing(false);
     }
-  }, [loadOverview, loadStories, setNotice]);
+  }, [briefDate, loadBrief, loadOverview, loadStories, setNotice, tab]);
 
   useEffect(() => {
     void loadOverview();
@@ -239,7 +363,7 @@ export function NewsPage({
   // --- 交互 ---------------------------------------------------------------
 
   const openStory = useCallback(
-    async (story: NewsArticle) => {
+    async (story: NewsArticleWithAnalysis) => {
       setSelected(story);
       void learningClient.recordEvent({
         module: "news",
@@ -275,7 +399,7 @@ export function NewsPage({
   );
 
   const toggleStar = useCallback(
-    async (story: NewsArticle) => {
+    async (story: NewsArticleWithAnalysis) => {
       try {
         const starred = await newsClient.toggleStar(story.id);
         const next = { ...story, starred };
@@ -291,7 +415,7 @@ export function NewsPage({
 
   /** 按需抓取文章页正文（仅 RSS 只有摘要时手动触发）。 */
   const fetchFullText = useCallback(
-    async (story: NewsArticle) => {
+    async (story: NewsArticleWithAnalysis) => {
       if (!story.url) return;
       setFetchingArticle(true);
       try {
@@ -324,7 +448,7 @@ export function NewsPage({
 
   /** 统一 AI 出口：单篇新闻 + 用户问题。 */
   const askAbout = useCallback(
-    (story: NewsArticle, prompt?: string) => {
+    (story: NewsArticleWithAnalysis, prompt?: string) => {
       const context: AppContextPayload = {
         module: "news",
         page: selected?.id === story.id ? "reader" : "list",
@@ -360,7 +484,14 @@ export function NewsPage({
     if (!selected) {
       onContextChange({
         module: "news",
-        page: tab === "starred" ? "starred" : tab === "sources" ? "sources" : "home",
+        page:
+          tab === "brief"
+            ? "brief"
+            : tab === "starred"
+              ? "starred"
+              : tab === "sources"
+                ? "sources"
+                : "home",
         view_state: { sources: sources.length, tab },
       });
       return;
@@ -441,6 +572,9 @@ export function NewsPage({
   }, [newSourceUrl, refresh, setNotice]);
 
 
+  const briefSections = brief?.sections.filter((section) => section.items.length > 0) ?? [];
+  const inBriefTab = tab === "brief";
+
   return (
     <div className="news-page news-page-shell">
       {/* 统一页面骨架：位置感（模块名 + 标题 + 说明）+ 操作位（栏目切换 / 搜索 / 刷新）。
@@ -450,7 +584,7 @@ export function NewsPage({
           <span className="page-shell-eyebrow">news</span>
           <h1>今日新闻</h1>
           <p className="page-shell-desc">
-            从订阅源聚合的新闻流；点开任意条目进入阅读与 AI 追问。
+            AI 评分排序的新闻流与每日简报；点开任意条目进入阅读与 AI 追问。
           </p>
         </div>
         <div className="page-shell-actions news-shell-actions">
@@ -458,13 +592,16 @@ export function NewsPage({
             {(
               [
                 ["today", "今日"],
+                ["brief", "每日简报"],
                 ["starred", "稍后读"],
                 ["sources", "订阅源"],
               ] as [NewsTab, string][]
             ).map(([key, label]) => (
               <button
                 key={key}
+                type="button"
                 className={tab === key ? "selected" : ""}
+                aria-current={tab === key ? "page" : undefined}
                 onClick={() => setTab(key)}
               >
                 {label}
@@ -483,6 +620,17 @@ export function NewsPage({
             />
             <button
               type="button"
+              className="news-analyze-button"
+              title="调用 AI 为待分析新闻批量评分（本批完成后刷新列表）"
+              onClick={() => void analyzeNews()}
+              disabled={analyzing}
+              aria-busy={analyzing}
+            >
+              <Sparkle size={14} className={analyzing ? "spin" : undefined} />
+              <span>{analyzing ? "评分中…" : "AI 评分"}</span>
+            </button>
+            <button
+              type="button"
               title="立即刷新全部订阅"
               onClick={() => void refresh()}
               disabled={refreshing || !hasSubscriptions}
@@ -492,6 +640,59 @@ export function NewsPage({
           </div>
         </div>
       </header>
+
+      {analyzing || analyzeReport || analyzeError ? (
+        <div
+          className={`news-analyze-bar${analyzing ? " is-running" : ""}${
+            analyzeError || analyzeReport?.status === "not_configured" ? " is-warn" : ""
+          }`}
+          role="status"
+          aria-live="polite"
+        >
+          {analyzing ? (
+            <>
+              <div className="news-analyze-line">
+                <Sparkle size={15} className="spin" />
+                <strong>AI 正在评分</strong>
+                <span>正在分析待评分新闻，完成后自动刷新列表…</span>
+              </div>
+              <div className="news-analyze-progress" aria-hidden="true">
+                <i />
+              </div>
+            </>
+          ) : analyzeError ? (
+            <div className="news-analyze-line">
+              <Warning size={15} />
+              <strong>AI 评分失败</strong>
+              <span>{analyzeError}</span>
+            </div>
+          ) : analyzeReport ? (
+            <div className="news-analyze-line">
+              <Sparkle size={15} />
+              <strong>AI 评分结果</strong>
+              {analyzeReport.status === "not_configured" ? (
+                <span>AI 未配置 · {analyzeReport.message}</span>
+              ) : analyzeReport.status === "busy" ? (
+                <span>{analyzeReport.message}</span>
+              ) : analyzeReport.status === "idle" ? (
+                <span>{analyzeReport.message || "没有待分析的新闻"}</span>
+              ) : (
+                <span>
+                  已评 <b>{analyzeReport.analyzed}</b> 条
+                  {analyzeReport.failed > 0 ? (
+                    <>
+                      {" "}· 失败 <b>{analyzeReport.failed}</b> 条
+                    </>
+                  ) : null}
+                  {analyzeReport.batch_limit > 0
+                    ? `（本批 ${analyzeReport.processed}/${analyzeReport.batch_limit}）`
+                    : null}
+                </span>
+              )}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {/* 健康面板：过去这里只显示「某一个源报了什么错」，而 2026-10-05 实测发现
           真正的问题是「11 个源里 6 个已死、1 个不报错但停更」。所以逐个列出来，
@@ -521,8 +722,179 @@ export function NewsPage({
         </div>
       ) : null}
 
+      {inBriefTab ? (
+        <section className="news-brief-view" aria-label="每日简报">
+          <header className="news-brief-head">
+            <div className="news-brief-heading">
+              <span className="news-brief-kicker">每日简报</span>
+              <h2 className="news-brief-date">{briefDate}</h2>
+              <p className="news-brief-desc">
+                按分类精选当日高分新闻；分数、一句话摘要与 AI 理由集中呈现，可回看近 7 日。
+              </p>
+            </div>
+            <div className="news-brief-dates" role="group" aria-label="选择简报日期">
+              {recentDates.map((date) => (
+                <button
+                  key={date}
+                  type="button"
+                  className={date === briefDate ? "selected" : ""}
+                  aria-pressed={date === briefDate}
+                  title={date}
+                  onClick={() => setBriefDate(date)}
+                >
+                  {briefDateShortLabel(date, recentDates[0])}
+                </button>
+              ))}
+            </div>
+          </header>
+
+          {briefLoading ? (
+            <div className="news-brief-state" role="status">
+              <Sparkle size={18} className="spin" />
+              <p>正在生成 {briefDate} 的每日简报…</p>
+            </div>
+          ) : !brief ? (
+            <div className="news-brief-state">
+              <p>暂时无法读取这一天的简报。</p>
+              <button
+                type="button"
+                className="news-ai-btn"
+                onClick={() => void loadBrief(briefDate)}
+              >
+                重新加载
+              </button>
+            </div>
+          ) : brief.total === 0 || briefSections.length === 0 ? (
+            <div className="news-brief-state is-empty">
+              <Sparkle size={22} />
+              <strong>这一天还没有简报</strong>
+              <p>
+                没有达到阈值的已评分条目。如果新闻尚未评分，先点「AI 评分」，完成后会自动刷新本页。
+              </p>
+              <button
+                type="button"
+                className="news-ai-btn"
+                onClick={() => void analyzeNews()}
+                disabled={analyzing}
+              >
+                <Sparkle size={14} className={analyzing ? "spin" : undefined} />
+                {analyzing ? "AI 评分中…" : "AI 评分"}
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="news-brief-stats">
+                <span>
+                  <b>{brief.total}</b> 条入选
+                </span>
+                <span>阈值 ≥ {brief.threshold.toFixed(1)} 分</span>
+                <span>每类 ≤ {brief.per_category_limit} 条</span>
+                <span>生成于 {formatDateTime(brief.generated_at)}</span>
+              </div>
+              {brief.relaxed ? (
+                <div className="news-brief-relaxed" role="status">
+                  <Warning size={14} />
+                  <span>高分条目不足，已放宽阈值补齐；补位条目已标注「已放宽阈值」。</span>
+                </div>
+              ) : null}
+              <div className="news-brief-sections">
+                {briefSections.map((section) => (
+                  <section className="news-brief-section" key={section.category}>
+                    <header className="news-brief-section-head">
+                      <h3>{section.label}</h3>
+                      <span className="news-brief-section-count">{section.count} 条</span>
+                      {section.relaxed ? (
+                        <span className="news-brief-relaxed-tag">含放宽阈值</span>
+                      ) : null}
+                    </header>
+                    <ul className="news-brief-list">
+                      {section.items.map((item) => (
+                        <li key={item.id}>
+                          <article
+                            className={`news-brief-entry${item.relaxed ? " is-relaxed" : ""}`}
+                          >
+                            <ScoreAnchor score={item.score} large />
+                            <div className="news-brief-entry-main">
+                              <button
+                                type="button"
+                                className="news-brief-title"
+                                onClick={() => openInBrowser(item.url)}
+                                title="打开原文"
+                              >
+                                {item.title}
+                              </button>
+                              {item.one_liner ? (
+                                <p className="news-brief-oneliner">{item.one_liner}</p>
+                              ) : null}
+                              {item.reason ? (
+                                <p className="news-brief-reason">AI 理由：{item.reason}</p>
+                              ) : null}
+                              <div className="news-brief-meta">
+                                <button
+                                  type="button"
+                                  className="news-brief-source"
+                                  onClick={() => openInBrowser(item.url)}
+                                >
+                                  {item.source} <ArrowSquareOut size={12} />
+                                </button>
+                                {item.published_at ? (
+                                  <span>{formatRelativeTime(item.published_at)}</span>
+                                ) : null}
+                                {item.relaxed ? (
+                                  <span className="news-brief-relaxed-tag">已放宽阈值</span>
+                                ) : null}
+                                {(item.tags ?? []).slice(0, 4).map((tag) => (
+                                  <span className="news-tag" key={tag}>
+                                    #{tag}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                          </article>
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+                ))}
+              </div>
+            </>
+          )}
+        </section>
+      ) : (
       <div className="news-body">
         <section className="news-list">
+          {tab === "today" && hasSubscriptions && !searchQuery.trim() ? (
+            <div className="news-list-toolbar">
+              <div className="news-list-toolbar-title">
+                <strong>
+                  {sourceFilter !== null
+                    ? sources.find((source) => source.id === sourceFilter)?.name ?? "来源筛选"
+                    : "今日榜单"}
+                </strong>
+                <small>
+                  {sort === "score" ? "按 AI 分数从高到低" : "按发布时间从新到旧"}
+                </small>
+              </div>
+              <div className="news-sort-switch" role="group" aria-label="排序方式">
+                <button
+                  type="button"
+                  className={sort === "score" ? "selected" : ""}
+                  aria-pressed={sort === "score"}
+                  onClick={() => setSort("score")}
+                >
+                  按分数
+                </button>
+                <button
+                  type="button"
+                  className={sort === "time" ? "selected" : ""}
+                  aria-pressed={sort === "time"}
+                  onClick={() => setSort("time")}
+                >
+                  按时间
+                </button>
+              </div>
+            </div>
+          ) : null}
           {!hasSubscriptions && tab === "today" ? (
             <div className="news-onboarding">
               <h3>选择你感兴趣的内容</h3>
@@ -676,18 +1048,43 @@ export function NewsPage({
                         />
                       ) : null}
                       <span className="news-story-main">
-                        <span className="news-story-title">{story.title}</span>
-                        <small className="news-story-meta">
-                          {story.source}
-                          {story.author ? ` · ${story.author}` : ""}
-                          {story.published_at ? ` · ${formatRelativeTime(story.published_at)}` : ""}
-                        </small>
-                        {/* 源站只给「据网络平台数据」这种碎片时，宁可明说没有摘要，
-                            也不把半句话当摘要渲染成「抓坏了」的样子。 */}
-                        {snippet ? (
+                        <span className="news-story-head">
+                          <ScoreAnchor
+                            score={story.score}
+                            analysisStatus={story.analysis_status}
+                          />
+                          <span className="news-story-heading">
+                            <span className="news-story-title">{story.title}</span>
+                            <small className="news-story-meta">
+                              {story.source}
+                              {story.author ? ` · ${story.author}` : ""}
+                              {story.published_at
+                                ? ` · ${formatRelativeTime(story.published_at)}`
+                                : ""}
+                            </small>
+                          </span>
+                        </span>
+                        {story.one_liner ? (
+                          <p className="news-story-oneliner">{story.one_liner}</p>
+                        ) : snippet ? (
                           <p className="news-story-snippet">{snippet}</p>
                         ) : story.summary ? (
                           <p className="news-story-snippet is-missing">源站未提供摘要</p>
+                        ) : null}
+                        {story.reason ? (
+                          <p className="news-story-reason">AI 理由：{story.reason}</p>
+                        ) : null}
+                        {story.analysis_status === "failed" ? (
+                          <p className="news-story-reason is-failed">AI 评分失败，暂无评分</p>
+                        ) : null}
+                        {story.tags && story.tags.length > 0 ? (
+                          <span className="news-story-tags">
+                            {story.tags.slice(0, 5).map((tag) => (
+                              <span className="news-tag" key={tag}>
+                                #{tag}
+                              </span>
+                            ))}
+                          </span>
                         ) : null}
                       </span>
                       {story.starred && <BookmarkSimple size={14} weight="fill" />}
@@ -781,6 +1178,7 @@ export function NewsPage({
           )}
         </section>
       </div>
+      )}
     </div>
   );
 }

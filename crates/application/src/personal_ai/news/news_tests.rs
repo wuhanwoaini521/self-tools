@@ -69,6 +69,12 @@ impl FakeNewsPort {
             summary: Some("delegates gathered".into()),
             is_read: false,
             starred: false,
+            score: None,
+            reason: None,
+            one_liner: None,
+            tags: Vec::new(),
+            analyzed_at: None,
+            analysis_status: devtoolbox_core::news::NewsAnalysisStatus::Pending,
         });
         port.articles.push(NewsArticle {
             id: 12,
@@ -83,6 +89,12 @@ impl FakeNewsPort {
             summary: Some("winds 16".into()),
             is_read: true,
             starred: false,
+            score: None,
+            reason: None,
+            one_liner: None,
+            tags: Vec::new(),
+            analyzed_at: None,
+            analysis_status: devtoolbox_core::news::NewsAnalysisStatus::Pending,
         });
         port
     }

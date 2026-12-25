@@ -12,16 +12,27 @@
 //!   `core::feed::{FetchedFeed, FetchedEntry}` 归一契约 + `feed_fetcher`；
 //! - 消费面：桌面 `news_*` 命令、Personal AI `news.*` 工具、MCP。
 
+pub mod analysis;
+pub mod brief;
 pub mod ports;
+pub mod rubric;
 pub mod service;
+pub mod sort;
 
+pub use analysis::{
+    NewsAnalysisConfig, NewsAnalysisLlmPort, NewsAnalysisReport, NewsAnalysisResult,
+    NewsAnalysisRunStatus, NewsAnalysisService, parse_analysis_response,
+};
+pub use brief::{BriefConfig, BriefItem, BriefSection, NewsBrief, select_brief};
 pub use devtoolbox_core::news::{
-    NewsArticle, NewsCategory, NewsSource, NewsSourceType, RecommendedSource, recommended_sources,
+    NewsAnalysisStatus, NewsArticle, NewsCategory, NewsSort, NewsSource, NewsSourceType,
+    RecommendedSource, recommended_sources,
 };
 pub use ports::{
     NewsError, NewsErrorKind, NewsIngestPort, NewsPort, NewsRefreshFailure, NewsRefreshReport,
     NewsRepositoryPort, NewsSourceHealth, NewsSourcesView,
 };
+pub use rubric::{NewsRubricStore, default_rubric};
 pub use service::{NewsIngestService, NewsService};
 
 #[cfg(test)]

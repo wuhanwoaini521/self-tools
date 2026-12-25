@@ -9,7 +9,10 @@
 
 use std::sync::Arc;
 
-use devtoolbox_application::news::{NewsCategory, NewsIngestPort, NewsPort, NewsService};
+use devtoolbox_application::news::{
+    NewsAnalysisReport, NewsAnalysisService, NewsArticle, NewsCategory, NewsIngestPort, NewsPort,
+    NewsService, NewsSort,
+};
 use serde::Deserialize;
 
 use crate::ai_api::ApiError;
@@ -64,16 +67,27 @@ pub async fn sources(
     })))
 }
 
-/// `GET /api/v1/news/headlines?scope=all|starred|by_category&limit=30`
+/// `GET /api/v1/news/headlines?scope=all|starred|by_category&limit=30&sort=time|score`
 ///
 /// scope 语义与桌面端 `news_headlines` 一致；默认 `all`。
+/// `sort=score`：已评分按分数降序在前，未评分排后按时间倒序。
 pub async fn headlines(
     axum::Extension(news): axum::Extension<Arc<NewsService>>,
     axum::extract::Query(params): axum::extract::Query<HeadlinesQuery>,
 ) -> Result<axum::Json<serde_json::Value>, ApiError> {
     let limit = params.limit.unwrap_or(30).clamp(1, 200) as i64;
+    let sort_raw = params
+        .sort
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("time");
+    let sort = NewsSort::from_id(sort_raw).ok_or_else(|| ApiError {
+        code: "invalid",
+        message: format!("sort must be time or score: {sort_raw}"),
+    })?;
     let articles = match params.scope.as_deref().unwrap_or("all") {
-        "starred" => news.starred(limit),
+        "starred" => news.starred_sorted(limit, sort),
         "by_category" => {
             let Some(category) = params.category.as_deref().and_then(parse_category) else {
                 return Err(ApiError {
@@ -81,7 +95,7 @@ pub async fn headlines(
                     message: "scope=by_category 需要合法的 category".to_string(),
                 });
             };
-            news.by_category(category, limit)
+            news.by_category_sorted(category, limit, sort)
         }
         "by_source" => {
             let Some(source_id) = params.source_id else {
@@ -90,9 +104,9 @@ pub async fn headlines(
                     message: "scope=by_source 需要 source_id".to_string(),
                 });
             };
-            news.by_source(source_id, limit)
+            news.by_source_sorted(source_id, limit, sort)
         }
-        _ => news.latest(limit),
+        _ => news.latest_sorted(limit, sort),
     }
     .map_err(|error| ApiError {
         code: "news_failed",
@@ -101,6 +115,127 @@ pub async fn headlines(
     Ok(axum::Json(serde_json::json!(
         articles.iter().map(article_json).collect::<Vec<_>>()
     )))
+}
+
+/// `POST /api/v1/news/analyze[?limit=N]`（也接受 JSON body `{"limit": N}`）。
+///
+/// 批量增量分析未评分文章；AI 未配置返回 200 + `status=not_configured`，
+/// 不崩溃也不抛错误。可配上限：env `SELF_TOOLS_NEWS_ANALYZE_BATCH`（默认 20，
+/// 硬上限 100）与 `SELF_TOOLS_NEWS_ANALYZE_CONCURRENCY`（默认 3，硬上限 8）。
+pub async fn analyze(
+    axum::Extension(analysis): axum::Extension<Arc<NewsAnalysisService>>,
+    axum::extract::Query(query): axum::extract::Query<AnalyzeQuery>,
+    body: axum::body::Bytes,
+) -> Result<axum::Json<serde_json::Value>, ApiError> {
+    let mut limit = query.limit;
+    if !body.is_empty() {
+        let value: serde_json::Value = serde_json::from_slice(&body).map_err(|error| ApiError {
+            code: "invalid",
+            message: format!("invalid analyze request json: {error}"),
+        })?;
+        if limit.is_none() {
+            limit = value
+                .get("limit")
+                .and_then(serde_json::Value::as_u64)
+                .map(|value| value as usize);
+        }
+    }
+    let report = analysis
+        .analyze_pending(limit)
+        .await
+        .map_err(|error| ApiError {
+            code: "news_analyze_failed",
+            message: error.to_string(),
+        })?;
+    Ok(axum::Json(analysis_report_json(&report)))
+}
+
+/// `GET /api/v1/news/brief?date=YYYY-MM-DD`（缺省 = 当前 UTC 日）。
+///
+/// 每日简报：按分类配额选 Top（总上限 20、每类上限 6、阈值 5.0），
+/// 不足时放宽阈值补齐并在条目/小节/顶层标注 `relaxed`。支持近几日回看，
+/// 日期口径为 `published_at`（缺失时回退 `analyzed_at`）。
+pub async fn brief(
+    axum::Extension(news): axum::Extension<Arc<NewsService>>,
+    axum::extract::Query(query): axum::extract::Query<BriefQuery>,
+) -> Result<axum::Json<serde_json::Value>, ApiError> {
+    let brief = news
+        .brief(query.date.as_deref())
+        .map_err(|error| match error {
+            devtoolbox_application::news::NewsError::InvalidDate(_) => ApiError {
+                code: "news_invalid_date",
+                message: error.to_string(),
+            },
+            other => ApiError {
+                code: "news_failed",
+                message: other.to_string(),
+            },
+        })?;
+    let sections: Vec<serde_json::Value> = brief
+        .sections
+        .iter()
+        .map(|section| {
+            let items: Vec<serde_json::Value> = section
+                .items
+                .iter()
+                .map(|item| {
+                    let article = &item.article;
+                    serde_json::json!({
+                        "id": article.id,
+                        "score": article.score,
+                        "title": article.title,
+                        "one_liner": article.one_liner,
+                        "reason": article.reason,
+                        "source": article.source_name,
+                        "source_id": article.source_id,
+                        "url": article.url,
+                        "published_at": article.published_at,
+                        "analyzed_at": article.analyzed_at,
+                        "tags": article.tags,
+                        "image_url": article.image_url,
+                        "relaxed": item.relaxed,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "category": section.category.id(),
+                "label": section.label,
+                "relaxed": section.relaxed,
+                "count": items.len(),
+                "items": items,
+            })
+        })
+        .collect();
+    Ok(axum::Json(serde_json::json!({
+        "date": brief.date,
+        "generated_at": brief.generated_at,
+        "threshold": brief.threshold,
+        "total_limit": brief.total_limit,
+        "per_category_limit": brief.per_category_limit,
+        "relaxed": brief.relaxed,
+        "total": brief.total,
+        "sections": sections,
+    })))
+}
+
+fn analysis_report_json(report: &NewsAnalysisReport) -> serde_json::Value {
+    let message = match report.status {
+        devtoolbox_application::news::NewsAnalysisRunStatus::NotConfigured => {
+            "AI provider 未配置：请在设置 → AI 中填写 base_url 与 model"
+        }
+        devtoolbox_application::news::NewsAnalysisRunStatus::NoPending => "没有待分析的新闻",
+        devtoolbox_application::news::NewsAnalysisRunStatus::Completed => "本批新闻分析完成",
+        devtoolbox_application::news::NewsAnalysisRunStatus::Busy => "已有分析批次正在运行",
+    };
+    serde_json::json!({
+        "status": report.status.id(),
+        "configured": report.configured,
+        "analyzed": report.analyzed,
+        "failed": report.failed,
+        "processed": report.processed,
+        "batch_limit": report.batch_limit,
+        "message": message,
+    })
 }
 
 /// `GET /api/v1/news/search?q=…&limit=20`
@@ -268,6 +403,17 @@ pub struct HeadlinesQuery {
     pub source_id: Option<i64>,
     pub category: Option<String>,
     pub limit: Option<usize>,
+    pub sort: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AnalyzeQuery {
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BriefQuery {
+    pub date: Option<String>,
 }
 
 /// 分类字符串 → 枚举（与桌面端 `parse_news_category` 同语义）。
@@ -308,8 +454,8 @@ fn source_json(source: &devtoolbox_application::news::NewsSource) -> serde_json:
     })
 }
 
-/// 文章 JSON —— 与桌面端 `news_article_json` 一致。
-fn article_json(article: &devtoolbox_application::news::NewsArticle) -> serde_json::Value {
+/// 文章 JSON —— 与桌面端 `news_article_json` 一致（含 AI 分析字段）。
+fn article_json(article: &NewsArticle) -> serde_json::Value {
     serde_json::json!({
         "id": article.id,
         "source_id": article.source_id,
@@ -322,5 +468,11 @@ fn article_json(article: &devtoolbox_application::news::NewsArticle) -> serde_js
         "summary": article.summary,
         "is_read": article.is_read,
         "starred": article.starred,
+        "score": article.score,
+        "reason": article.reason,
+        "one_liner": article.one_liner,
+        "tags": article.tags,
+        "analyzed_at": article.analyzed_at,
+        "analysis_status": article.analysis_status.id(),
     })
 }
