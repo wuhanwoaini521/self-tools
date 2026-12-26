@@ -181,6 +181,8 @@ function panelYearText(node: StarNode): string {
 export interface HistoryStarProps {
   periods: SemanticPeriod[];
   details: Record<string, SemanticPeriodDetail>;
+  /** 由树目录/长河携带的当前朝代；传入时同步到星图选中项。 */
+  selectedPeriodId?: string;
   periodErrors?: Record<string, string>;
   onEnsurePeriod: (periodId: string) => void;
   onOpenEvent: (eventId: string) => void;
@@ -190,12 +192,19 @@ export interface HistoryStarProps {
 export function HistoryStar({
   periods,
   details,
+  selectedPeriodId,
   periodErrors,
   onEnsurePeriod,
   onOpenEvent,
   onOpenRiverPeriod,
 }: HistoryStarProps) {
-  const [activePeriodId, setActivePeriodId] = useState(DEFAULT_HISTORY_PERIOD_ID);
+  const [activePeriodId, setActivePeriodId] = useState(
+    selectedPeriodId || DEFAULT_HISTORY_PERIOD_ID,
+  );
+  useEffect(() => {
+    if (!selectedPeriodId) return;
+    setActivePeriodId(selectedPeriodId);
+  }, [selectedPeriodId]);
   const [mode, setMode] = useState<StarMode>("dynasty");
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const [hoverId, setHoverId] = useState<string | null>(null);

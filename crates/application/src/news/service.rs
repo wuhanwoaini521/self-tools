@@ -12,15 +12,17 @@
 use std::sync::Arc;
 
 use devtoolbox_core::feed::FetchedFeed;
-use devtoolbox_core::news::{NewsArticle, NewsCategory, NewsSort, NewsSource};
+use devtoolbox_core::news::{NewsArticle, NewsCategory, NewsSort, NewsSource, NewsTopic};
 
 use crate::feed::FeedFetcherPort;
 use crate::news::analysis::NewsAnalysisService;
 use crate::news::brief::{BriefConfig, NewsBrief, resolve_brief_date, select_brief};
+use crate::news::cluster::NewsClusteringService;
 use crate::news::ports::{
     NewsError, NewsIngestPort, NewsPort, NewsRefreshFailure, NewsRefreshReport, NewsRepositoryPort,
     NewsSourceHealth, NewsSourcesView,
 };
+use crate::news::topic::{group_articles_by_topic, sort_topics};
 use crate::time::now_unix;
 
 /// 关键词 / 分类查询的 limit 上限（防模型或前端传 1e9）。
@@ -103,6 +105,82 @@ impl NewsService {
             .map_err(store_failure)
     }
 
+    /// 主题组头条（scope=all）：组内代表文章最高分/最新，sort=time 按组内最新时间。
+    pub fn latest_topics(&self, limit: i64, sort: NewsSort) -> Result<Vec<NewsTopic>, NewsError> {
+        let articles = self
+            .repository
+            .query_articles(None, None, i64::MAX)
+            .map_err(store_failure)?;
+        let mut topics = group_articles_by_topic(articles);
+        sort_topics(&mut topics, sort);
+        topics.truncate(clamp(limit) as usize);
+        Ok(topics)
+    }
+
+    /// 主题组头条（按分类）。
+    pub fn by_category_topics(
+        &self,
+        category: NewsCategory,
+        limit: i64,
+        sort: NewsSort,
+    ) -> Result<Vec<NewsTopic>, NewsError> {
+        let source_ids: Vec<i64> = self
+            .repository
+            .list_sources()
+            .map_err(store_failure)?
+            .into_iter()
+            .filter(|source| source.category == category)
+            .map(|source| source.id)
+            .collect();
+        let articles: Vec<NewsArticle> = self
+            .repository
+            .query_articles(None, None, i64::MAX)
+            .map_err(store_failure)?
+            .into_iter()
+            .filter(|article| source_ids.contains(&article.source_id))
+            .collect();
+        let mut topics = group_articles_by_topic(articles);
+        sort_topics(&mut topics, sort);
+        topics.truncate(clamp(limit) as usize);
+        Ok(topics)
+    }
+
+    /// 主题组头条（按源；未知源受控失败）。
+    pub fn by_source_topics(
+        &self,
+        source_id: i64,
+        limit: i64,
+        sort: NewsSort,
+    ) -> Result<Vec<NewsTopic>, NewsError> {
+        self.ensure_source(source_id)?;
+        let articles: Vec<NewsArticle> = self
+            .repository
+            .query_articles(None, None, i64::MAX)
+            .map_err(store_failure)?
+            .into_iter()
+            .filter(|article| article.source_id == source_id)
+            .collect();
+        let mut topics = group_articles_by_topic(articles);
+        sort_topics(&mut topics, sort);
+        topics.truncate(clamp(limit) as usize);
+        Ok(topics)
+    }
+
+    /// 主题组头条（收藏范围）。
+    pub fn starred_topics(&self, limit: i64, sort: NewsSort) -> Result<Vec<NewsTopic>, NewsError> {
+        let articles: Vec<NewsArticle> = self
+            .repository
+            .query_articles(None, None, i64::MAX)
+            .map_err(store_failure)?
+            .into_iter()
+            .filter(|article| article.starred)
+            .collect();
+        let mut topics = group_articles_by_topic(articles);
+        sort_topics(&mut topics, sort);
+        topics.truncate(clamp(limit) as usize);
+        Ok(topics)
+    }
+
     /// 每日简报：按 UTC 日期选分类 Top（默认今天；支持回看历史日期）。
     ///
     /// 日期口径见 `news::brief`：`published_at` 为主，缺失回退 `analyzed_at`。
@@ -118,13 +196,14 @@ impl NewsService {
             .into_iter()
             .map(|source| (source.id, source.category))
             .collect();
-        let candidates: Vec<(NewsCategory, NewsArticle)> = articles
+        let candidates: Vec<(NewsCategory, NewsTopic)> = group_articles_by_topic(articles)
             .into_iter()
-            .filter_map(|article| {
+            .filter_map(|topic| {
+                // 分类取代表文章所属新闻源的分类；同事件只占一席。
                 categories
-                    .get(&article.source_id)
+                    .get(&topic.representative.source_id)
                     .copied()
-                    .map(|category| (category, article))
+                    .map(|category| (category, topic))
             })
             .collect();
         let config = BriefConfig::default();
@@ -243,6 +322,8 @@ pub struct NewsIngestService<F: FeedFetcherPort> {
     fetcher: F,
     /// 抓取入库后的异步 AI 评分触发（未装配时保持纯抓取，不阻塞刷新）。
     analysis: Option<Arc<NewsAnalysisService>>,
+    /// 抓取入库后串在评分之后的主题聚类触发。
+    cluster: Option<Arc<NewsClusteringService>>,
 }
 
 impl<F: FeedFetcherPort> NewsIngestService<F> {
@@ -252,6 +333,7 @@ impl<F: FeedFetcherPort> NewsIngestService<F> {
             service,
             fetcher,
             analysis: None,
+            cluster: None,
         }
     }
 
@@ -262,28 +344,56 @@ impl<F: FeedFetcherPort> NewsIngestService<F> {
         self
     }
 
-    /// 有新增文章且 AI 已配置时，异步触发一批增量评分（不阻塞/不影响抓取结果）。
+    /// 装配 ingest 后的主题聚类（评分完成之后自动触发）。
+    #[must_use]
+    pub fn with_cluster(mut self, cluster: Arc<NewsClusteringService>) -> Self {
+        self.cluster = Some(cluster);
+        self
+    }
+
+    /// 有新增文章时，异步触发增量评分（若已配置）并在其后自动触发主题聚类
+    /// （不阻塞/不影响抓取结果）。
     fn trigger_background_analysis(&self, new_articles: usize) {
         if new_articles == 0 {
             return;
         }
-        let Some(analysis) = &self.analysis else {
-            return;
-        };
-        if !analysis.is_configured() {
+        let analysis = self
+            .analysis
+            .as_ref()
+            .filter(|analysis| analysis.is_configured())
+            .map(Arc::clone);
+        let cluster = self.cluster.as_ref().map(Arc::clone);
+        if analysis.is_none() && cluster.is_none() {
             return;
         }
-        let analysis = Arc::clone(analysis);
         tokio::spawn(async move {
-            match analysis.analyze_pending(None).await {
-                Ok(report) if report.failed > 0 => {
-                    eprintln!(
-                        "[news] background analysis: analyzed={} failed={}",
-                        report.analyzed, report.failed
-                    );
+            if let Some(analysis) = analysis {
+                match analysis.analyze_pending(None).await {
+                    Ok(report) if report.failed > 0 => {
+                        eprintln!(
+                            "[news] background analysis: analyzed={} failed={}",
+                            report.analyzed, report.failed
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(error) => eprintln!("[news] background analysis failed: {error}"),
                 }
-                Ok(_) => {}
-                Err(error) => eprintln!("[news] background analysis failed: {error}"),
+            }
+            if let Some(cluster) = cluster {
+                match cluster.cluster_pending(false).await {
+                    Ok(report) if report.processed > 0 => {
+                        eprintln!(
+                            "[news] background clustering: processed={} new_topics={} joined={} ai={} degraded={}",
+                            report.processed,
+                            report.created_topics,
+                            report.joined_topics,
+                            report.ai_judged,
+                            report.ai_degraded
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(error) => eprintln!("[news] background clustering failed: {error}"),
+                }
             }
         });
     }

@@ -18,6 +18,7 @@ use devtoolbox_core::news::{NewsAnalysisStatus, NewsArticle, NewsCategory};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 
+use crate::news::cluster::NewsClusteringService;
 use crate::news::ports::{NewsError, NewsRepositoryPort};
 use crate::news::rubric::NewsRubricStore;
 use crate::time::now_unix;
@@ -357,6 +358,8 @@ pub struct NewsAnalysisService {
     rubrics: NewsRubricStore,
     config: NewsAnalysisConfig,
     running: AtomicBool,
+    /// 评分完成后的自动主题聚类（未装配时保持纯评分）。
+    cluster: Option<Arc<NewsClusteringService>>,
 }
 
 impl NewsAnalysisService {
@@ -373,7 +376,15 @@ impl NewsAnalysisService {
             rubrics,
             config,
             running: AtomicBool::new(false),
+            cluster: None,
         }
+    }
+
+    /// 装配评分完成后的自动主题聚类。
+    #[must_use]
+    pub fn with_cluster(mut self, cluster: Arc<NewsClusteringService>) -> Self {
+        self.cluster = Some(cluster);
+        self
     }
 
     /// AI 是否已配置（ingest 后异步触发前可先判断，避免无谓 spawn）。
@@ -408,6 +419,12 @@ impl NewsAnalysisService {
         }
         let result = self.run_batch(batch_limit).await;
         self.running.store(false, Ordering::Release);
+        if result.is_ok()
+            && let Some(cluster) = &self.cluster
+            && let Err(error) = cluster.cluster_pending(false).await
+        {
+            eprintln!("[news] automatic clustering failed: {error}");
+        }
         result
     }
 
@@ -531,6 +548,7 @@ mod tests {
             tags: Vec::new(),
             analyzed_at: None,
             analysis_status: NewsAnalysisStatus::Pending,
+            topic_id: None,
         }
     }
 

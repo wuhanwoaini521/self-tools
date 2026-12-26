@@ -215,4 +215,63 @@ impl NewsRepositoryPort for NewsRepositoryAdapter {
             .articles_for_brief(start, end, limit)
             .map_err(|error| error.to_string())
     }
+
+    fn unclustered_articles(&self, limit: i64) -> Result<Vec<NewsArticle>, String> {
+        self.lock()
+            .unclustered_articles(limit)
+            .map_err(|error| error.to_string())
+    }
+
+    fn articles_with_topic(&self) -> Result<Vec<NewsArticle>, String> {
+        self.lock()
+            .articles_with_topic()
+            .map_err(|error| error.to_string())
+    }
+
+    fn create_topic(&self, topic: &devtoolbox_core::news::NewsTopic) -> Result<i64, String> {
+        self.lock()
+            .create_topic(topic)
+            .map_err(|error| error.to_string())
+    }
+
+    fn update_topic(&self, topic: &devtoolbox_core::news::NewsTopic) -> Result<(), String> {
+        self.lock()
+            .update_topic(topic)
+            .map_err(|error| error.to_string())
+    }
+
+    fn assign_article_topic(&self, article_id: i64, topic_id: i64) -> Result<(), String> {
+        self.lock()
+            .assign_article_topic(article_id, topic_id)
+            .map_err(|error| error.to_string())
+    }
+
+    fn clear_topics(&self) -> Result<(), String> {
+        self.lock()
+            .clear_topics()
+            .map_err(|error| error.to_string())
+    }
+
+    fn cached_topic_verdict(
+        &self,
+        article_id: i64,
+        candidate_id: i64,
+    ) -> Result<Option<bool>, String> {
+        self.lock()
+            .cached_topic_verdict(article_id, candidate_id)
+            .map_err(|error| error.to_string())
+    }
+
+    fn save_topic_verdict(
+        &self,
+        topic_id: i64,
+        article_id: i64,
+        candidate_id: i64,
+        same_event: bool,
+        judged_at: i64,
+    ) -> Result<(), String> {
+        self.lock()
+            .save_topic_verdict(topic_id, article_id, candidate_id, same_event, judged_at)
+            .map_err(|error| error.to_string())
+    }
 }

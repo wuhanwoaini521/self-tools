@@ -30,10 +30,11 @@ pub struct ApiError {
 
 impl axum::response::IntoResponse for ApiError {
     fn into_response(self) -> axum::response::Response {
-        const BAD_REQUEST_CODES: [&str; 20] = [
+        const BAD_REQUEST_CODES: [&str; 21] = [
             "invalid",
             "settings_invalid",
             "news_invalid_category",
+            "news_invalid_date",
             "conversation_invalid_role",
             "ai_not_configured",
             "language_invalid_mark",

@@ -10,8 +10,8 @@
 use std::sync::Arc;
 
 use devtoolbox_application::news::{
-    NewsAnalysisReport, NewsAnalysisService, NewsArticle, NewsCategory, NewsIngestPort, NewsPort,
-    NewsService, NewsSort,
+    NewsAnalysisReport, NewsAnalysisService, NewsArticle, NewsCategory, NewsClusteringService,
+    NewsIngestPort, NewsPort, NewsService, NewsSort, NewsTopic,
 };
 use serde::Deserialize;
 
@@ -86,8 +86,8 @@ pub async fn headlines(
         code: "invalid",
         message: format!("sort must be time or score: {sort_raw}"),
     })?;
-    let articles = match params.scope.as_deref().unwrap_or("all") {
-        "starred" => news.starred_sorted(limit, sort),
+    let topics = match params.scope.as_deref().unwrap_or("all") {
+        "starred" => news.starred_topics(limit, sort),
         "by_category" => {
             let Some(category) = params.category.as_deref().and_then(parse_category) else {
                 return Err(ApiError {
@@ -95,7 +95,7 @@ pub async fn headlines(
                     message: "scope=by_category 需要合法的 category".to_string(),
                 });
             };
-            news.by_category_sorted(category, limit, sort)
+            news.by_category_topics(category, limit, sort)
         }
         "by_source" => {
             let Some(source_id) = params.source_id else {
@@ -104,17 +104,49 @@ pub async fn headlines(
                     message: "scope=by_source 需要 source_id".to_string(),
                 });
             };
-            news.by_source_sorted(source_id, limit, sort)
+            news.by_source_topics(source_id, limit, sort)
         }
-        _ => news.latest_sorted(limit, sort),
+        _ => news.latest_topics(limit, sort),
     }
     .map_err(|error| ApiError {
         code: "news_failed",
         message: error.to_string(),
     })?;
     Ok(axum::Json(serde_json::json!(
-        articles.iter().map(article_json).collect::<Vec<_>>()
+        topics.iter().map(topic_json).collect::<Vec<_>>()
     )))
+}
+
+/// `POST /api/v1/news/cluster[?rebuild=1]` —— 手动触发主题聚类。
+///
+/// 缺省增量只处理 `topic_id` 为空的文章；`rebuild=1` 清空主题后全量重跑。
+/// AI 未配置/调用失败/解析失败均降级为相似度结论，200 返回统计与降级原因。
+pub async fn cluster(
+    axum::Extension(cluster): axum::Extension<Arc<NewsClusteringService>>,
+    axum::extract::Query(query): axum::extract::Query<ClusterQuery>,
+) -> Result<axum::Json<serde_json::Value>, ApiError> {
+    let rebuild = query.rebuild.as_deref().is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    });
+    let report = cluster
+        .cluster_pending(rebuild)
+        .await
+        .map_err(|error| ApiError {
+            code: "news_cluster_failed",
+            message: error.to_string(),
+        })?;
+    Ok(axum::Json(serde_json::json!({
+        "processed": report.processed,
+        "created_topics": report.created_topics,
+        "joined_topics": report.joined_topics,
+        "ai_judged": report.ai_judged,
+        "ai_cache_hits": report.ai_cache_hits,
+        "ai_degraded": report.ai_degraded,
+        "degraded_reasons": report.degraded_reasons,
+    })))
 }
 
 /// `POST /api/v1/news/analyze[?limit=N]`（也接受 JSON body `{"limit": N}`）。
@@ -179,22 +211,9 @@ pub async fn brief(
                 .items
                 .iter()
                 .map(|item| {
-                    let article = &item.article;
-                    serde_json::json!({
-                        "id": article.id,
-                        "score": article.score,
-                        "title": article.title,
-                        "one_liner": article.one_liner,
-                        "reason": article.reason,
-                        "source": article.source_name,
-                        "source_id": article.source_id,
-                        "url": article.url,
-                        "published_at": article.published_at,
-                        "analyzed_at": article.analyzed_at,
-                        "tags": article.tags,
-                        "image_url": article.image_url,
-                        "relaxed": item.relaxed,
-                    })
+                    let mut value = topic_json(&item.topic);
+                    value["relaxed"] = serde_json::json!(item.relaxed);
+                    value
                 })
                 .collect();
             serde_json::json!({
@@ -416,6 +435,11 @@ pub struct BriefQuery {
     pub date: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ClusterQuery {
+    pub rebuild: Option<String>,
+}
+
 /// 分类字符串 → 枚举（与桌面端 `parse_news_category` 同语义）。
 fn parse_category(raw: &str) -> Option<NewsCategory> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -474,5 +498,57 @@ fn article_json(article: &NewsArticle) -> serde_json::Value {
         "tags": article.tags,
         "analyzed_at": article.analyzed_at,
         "analysis_status": article.analysis_status.id(),
+        "topic_id": article.topic_id,
     })
+}
+
+/// 主题成员 JSON（组内各家：id/source/title/url/score/published_at/one_liner）。
+fn topic_member_json(article: &NewsArticle, representative_id: i64) -> serde_json::Value {
+    serde_json::json!({
+        "id": article.id,
+        "source": article.source_name,
+        "source_id": article.source_id,
+        "title": article.title,
+        "url": article.url,
+        "score": article.score,
+        "published_at": article.published_at,
+        "one_liner": article.one_liner,
+        "is_representative": article.id == representative_id,
+    })
+}
+
+/// 主题组 JSON：代表文章字段置顶 + topic_id/组分数/成员数/来源数/members。
+fn topic_json(topic: &NewsTopic) -> serde_json::Value {
+    let representative = &topic.representative;
+    let mut value = article_json(representative);
+    let object = value.as_object_mut().expect("article json object");
+    object.insert(
+        "topic_id".to_string(),
+        serde_json::json!(representative.topic_id),
+    );
+    object.insert(
+        "member_count".to_string(),
+        serde_json::json!(topic.member_count),
+    );
+    object.insert(
+        "source_count".to_string(),
+        serde_json::json!(topic.source_count),
+    );
+    object.insert("group_score".to_string(), serde_json::json!(topic.score));
+    object.insert(
+        "score_note".to_string(),
+        serde_json::json!(topic.score_note),
+    );
+    object.insert("latest_at".to_string(), serde_json::json!(topic.latest_at));
+    object.insert(
+        "members".to_string(),
+        serde_json::json!(
+            topic
+                .members
+                .iter()
+                .map(|member| topic_member_json(member, representative.id))
+                .collect::<Vec<_>>()
+        ),
+    );
+    value
 }

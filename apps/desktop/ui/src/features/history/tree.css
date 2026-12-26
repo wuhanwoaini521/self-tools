@@ -1,0 +1,882 @@
+/* ==========================================================================
+ * 历史树目录（第三期）—— 正式目录树样式
+ * 只在 .history-tree 作用域内生效，全部颜色由全局主题 token 派生。
+ * ========================================================================== */
+
+.history-tree {
+  --tree-surface: var(--history-v2-raised, var(--panel-raised, #ffffff));
+  --tree-surface-soft: color-mix(
+    in srgb,
+    var(--tree-surface) 76%,
+    var(--history-v2-paper, var(--bg, #f4f2ee))
+  );
+  --tree-line: var(--history-v2-line, var(--line, rgba(56, 48, 40, 0.1)));
+  --tree-ink: var(--history-v2-ink, var(--text, #262422));
+  --tree-muted: var(--history-v2-muted, var(--muted, #6a645d));
+  --tree-faint: var(--history-v2-faint, var(--faint, #7f7871));
+  --tree-accent: var(--history-v2-accent, var(--accent, #776a93));
+  --tree-accent-ink: var(--history-v2-accent-ink, var(--accent-hover, #6f6388));
+  --tree-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono",
+    monospace;
+
+  max-width: 1320px;
+  min-width: 0;
+  margin: 0 auto;
+  color: var(--tree-ink);
+}
+
+.history-tree *,
+.history-tree *::before,
+.history-tree *::after {
+  box-sizing: border-box;
+}
+
+.history-tree mark {
+  padding: 0 2px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--tree-accent) 22%, transparent);
+  color: inherit;
+}
+
+/* ---------- 工具栏 / 搜索 ---------- */
+.history-tree-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 12px;
+  margin: 8px 0 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--tree-line);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--tree-surface) 88%, transparent);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--tree-ink) 5%, transparent);
+}
+
+.history-tree-search {
+  display: flex;
+  flex: 1 1 260px;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--tree-line);
+  border-radius: 10px;
+  background: var(--tree-surface);
+  color: var(--tree-faint);
+}
+
+.history-tree-search:focus-within {
+  border-color: color-mix(in srgb, var(--tree-accent) 55%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--tree-accent) 11%, transparent);
+}
+
+.history-tree-search input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--tree-ink);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.history-tree-search input::placeholder {
+  color: var(--tree-faint);
+}
+
+.history-tree-search button {
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--tree-faint);
+  cursor: pointer;
+}
+
+.history-tree-search button:hover {
+  background: color-mix(in srgb, var(--tree-ink) 6%, transparent);
+  color: var(--tree-ink);
+}
+
+.history-tree-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.history-tree-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 13px;
+  border: 1px solid var(--tree-line);
+  border-radius: 999px;
+  background: var(--tree-surface);
+  color: var(--tree-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color 0.16s ease,
+    border-color 0.16s ease,
+    color 0.16s ease;
+}
+
+.history-tree-action:hover {
+  border-color: color-mix(in srgb, var(--tree-accent) 32%, transparent);
+  background: color-mix(in srgb, var(--tree-accent) 7%, var(--tree-surface));
+  color: var(--tree-accent-ink);
+}
+
+.history-tree-summary {
+  display: flex;
+  flex: 1 0 100%;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  color: var(--tree-faint);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.history-tree-search-status {
+  color: var(--tree-accent-ink);
+  font-weight: 600;
+}
+
+/* ---------- 搜索未加载提示 ---------- */
+.history-tree-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border: 1px dashed var(--tree-line);
+  border-radius: 12px;
+  background: var(--tree-surface-soft);
+  color: var(--tree-muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.history-tree-hint-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 92px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.history-tree-hint-chip {
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--tree-line);
+  border-radius: 999px;
+  background: var(--tree-surface);
+  color: var(--tree-muted);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.history-tree-hint-chip:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--tree-accent) 35%, transparent);
+  color: var(--tree-accent-ink);
+}
+
+.history-tree-hint-chip:disabled {
+  opacity: 0.62;
+  cursor: wait;
+}
+
+/* ---------- 空状态 ---------- */
+.history-tree-empty {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  padding: 30px 18px;
+  border: 1px solid var(--tree-line);
+  border-radius: 14px;
+  background: var(--tree-surface);
+  color: var(--tree-muted);
+  text-align: center;
+}
+
+.history-tree-empty strong {
+  color: var(--tree-ink);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.history-tree-empty p {
+  max-width: 460px;
+  margin: 0;
+  color: var(--tree-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+/* ---------- 大时代分组 ---------- */
+.history-tree-eras {
+  display: grid;
+  gap: 10px;
+}
+
+.history-tree-era {
+  min-width: 0;
+  margin: 0;
+  padding: 10px 12px 8px;
+  border: 1px solid var(--tree-line);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--tree-surface) 86%, transparent);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--tree-ink) 4%, transparent);
+}
+
+.history-tree-era-label {
+  margin: 0 0 6px;
+  padding: 0 2px 6px;
+  border-bottom: 1px solid color-mix(in srgb, var(--tree-ink) 6%, transparent);
+  color: var(--tree-faint);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+}
+
+.history-tree-era-periods {
+  display: grid;
+  gap: 1px;
+}
+
+/* ---------- 朝代行 ---------- */
+.history-tree-period {
+  min-width: 0;
+  border-radius: 10px;
+}
+
+.history-tree-period-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 42px;
+  padding: 2px 4px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  transition:
+    background-color 0.16s ease,
+    border-color 0.16s ease;
+}
+
+.history-tree-period-row:hover {
+  background: color-mix(in srgb, var(--tree-ink) 3%, transparent);
+}
+
+.history-tree-period.is-selected > .history-tree-period-row {
+  border-color: color-mix(in srgb, var(--tree-accent) 24%, transparent);
+  background: color-mix(in srgb, var(--tree-accent) 7%, transparent);
+}
+
+.history-tree-expand {
+  display: grid;
+  flex: 0 0 32px;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--tree-faint);
+  cursor: pointer;
+  transition:
+    background-color 0.16s ease,
+    color 0.16s ease;
+}
+
+.history-tree-expand:hover {
+  background: color-mix(in srgb, var(--tree-ink) 6%, transparent);
+  color: var(--tree-ink);
+}
+
+.history-tree-period-main {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  min-width: 0;
+  padding: 6px 4px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.history-tree-period-title {
+  color: var(--tree-ink);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.history-tree-period.is-selected .history-tree-period-title {
+  color: var(--tree-accent-ink);
+}
+
+.history-tree-period.is-matched .history-tree-period-title {
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--tree-accent) 45%, transparent);
+  text-underline-offset: 3px;
+}
+
+.history-tree-period-years,
+.history-tree-year {
+  color: var(--tree-faint);
+  font-family: var(--tree-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.history-tree-period-count {
+  color: var(--tree-faint);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.history-tree-concurrent {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border: 1px dashed color-mix(in srgb, var(--tree-accent) 38%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--tree-accent) 6%, transparent);
+  color: var(--tree-accent-ink);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+
+.history-tree-concurrent-note {
+  flex: 1 0 100%;
+  color: var(--tree-faint);
+  font-size: 10.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.history-tree-star {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  min-height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--tree-line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--tree-muted);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color 0.16s ease,
+    border-color 0.16s ease,
+    color 0.16s ease;
+}
+
+.history-tree-star:hover {
+  border-color: color-mix(in srgb, var(--tree-accent) 35%, transparent);
+  background: color-mix(in srgb, var(--tree-accent) 6%, transparent);
+  color: var(--tree-accent-ink);
+}
+
+/* ---------- 阶段与事件 ---------- */
+.history-tree-period-body {
+  min-width: 0;
+  margin: 0 0 6px 20px;
+  padding: 0 0 2px 12px;
+  border-left: 1px solid color-mix(in srgb, var(--tree-ink) 9%, transparent);
+}
+
+.history-tree-stage {
+  min-width: 0;
+  margin: 1px 0;
+}
+
+.history-tree-stage-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 36px;
+  padding: 1px 2px;
+  border-radius: 8px;
+  transition: background-color 0.16s ease;
+}
+
+.history-tree-stage-row:hover {
+  background: color-mix(in srgb, var(--tree-ink) 2.5%, transparent);
+}
+
+.history-tree-stage-toggle {
+  display: grid;
+  flex: 0 0 28px;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--tree-faint);
+  cursor: pointer;
+}
+
+.history-tree-stage-toggle:hover {
+  background: color-mix(in srgb, var(--tree-ink) 6%, transparent);
+  color: var(--tree-ink);
+}
+
+.history-tree-stage-title {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  min-width: 0;
+  padding: 4px 2px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.history-tree-stage-title strong {
+  color: var(--tree-ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.history-tree-stage.is-matched > .history-tree-stage-row .history-tree-stage-title strong {
+  color: var(--tree-accent-ink);
+}
+
+.history-tree-stage-meta {
+  color: var(--tree-faint);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+.history-tree-events {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+  margin: 0 0 5px 13px;
+  padding: 0 0 0 10px;
+  border-left: 1px solid color-mix(in srgb, var(--tree-ink) 7%, transparent);
+}
+
+.history-tree-event-wrap {
+  min-width: 0;
+  border-radius: 8px;
+}
+
+.history-tree-event-wrap.is-current {
+  background: color-mix(in srgb, var(--tree-accent) 8%, transparent);
+  box-shadow: inset 2px 0 0 var(--tree-accent);
+}
+
+.history-tree-event-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 0 2px 0 0;
+  border-radius: 8px;
+  transition: background-color 0.14s ease;
+}
+
+.history-tree-event-row:hover {
+  background: color-mix(in srgb, var(--tree-ink) 3%, transparent);
+}
+
+.history-tree-event {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.history-tree-event-year {
+  flex: 0 0 auto;
+  min-width: 78px;
+  color: var(--tree-faint);
+  font-family: var(--tree-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.history-tree-event-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--tree-ink);
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.history-tree-event-relcount {
+  flex: 0 0 auto;
+  color: var(--tree-faint);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.history-tree-event.is-normal .history-tree-event-name {
+  color: color-mix(in srgb, var(--tree-ink) 84%, var(--tree-muted));
+  font-weight: 450;
+}
+
+.history-tree-event.is-major .history-tree-event-name {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.history-tree-event.is-critical .history-tree-event-name {
+  color: var(--tree-ink);
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.history-tree-event.is-critical .history-tree-event-year {
+  color: var(--tree-accent-ink);
+  font-weight: 600;
+}
+
+.history-tree-event.is-current {
+  color: var(--tree-accent-ink);
+}
+
+.history-tree-rel-toggle {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  min-height: 26px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--tree-faint);
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease,
+    color 0.14s ease;
+}
+
+.history-tree-rel-toggle:hover,
+.history-tree-rel-toggle[aria-expanded="true"] {
+  border-color: color-mix(in srgb, var(--tree-accent) 26%, transparent);
+  background: color-mix(in srgb, var(--tree-accent) 6%, transparent);
+  color: var(--tree-accent-ink);
+}
+
+/* ---------- 关系动线 ---------- */
+.history-tree-relations {
+  margin: 0 6px 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--tree-line);
+  border-radius: 10px;
+  background: var(--tree-surface-soft);
+  color: var(--tree-muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.history-tree-rel-flow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.history-tree-rel-step {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.history-tree-rel-verb {
+  color: var(--tree-muted);
+  font-size: 10.5px;
+  font-style: normal;
+  white-space: nowrap;
+}
+
+.history-tree-rel-verb::before,
+.history-tree-rel-verb::after {
+  content: "→";
+  margin: 0 2px;
+  color: var(--tree-faint);
+}
+
+.history-tree-rel-node {
+  max-width: 100%;
+  padding: 2px 8px;
+  border: 1px solid color-mix(in srgb, var(--tree-ink) 10%, transparent);
+  border-radius: 999px;
+  background: var(--tree-surface);
+  color: var(--tree-ink);
+  font: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.history-tree-rel-node:hover {
+  border-color: color-mix(in srgb, var(--tree-accent) 34%, transparent);
+  color: var(--tree-accent-ink);
+}
+
+.history-tree-rel-current {
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--tree-accent) 11%, transparent);
+  color: var(--tree-accent-ink);
+  font-size: 11.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.history-tree-rel-empty {
+  color: var(--tree-faint);
+  font-size: 11px;
+}
+
+/* ---------- 加载 / 空占位 ---------- */
+.history-tree-period-loading,
+.history-tree-period-empty,
+.history-tree-stage-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  color: var(--tree-faint);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.history-tree-period-loading,
+.history-tree-period-empty {
+  margin: 0 0 8px 20px;
+  padding: 9px 12px;
+  border-left: 1px solid color-mix(in srgb, var(--tree-ink) 9%, transparent);
+}
+
+.history-tree-stage-empty {
+  margin: 0 0 4px 28px;
+  padding: 5px 8px;
+  font-size: 11px;
+}
+
+.history-tree-inline-action {
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--tree-line);
+  border-radius: 999px;
+  background: var(--tree-surface);
+  color: var(--tree-accent-ink);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.history-tree-inline-action:hover {
+  border-color: color-mix(in srgb, var(--tree-accent) 35%, transparent);
+  background: color-mix(in srgb, var(--tree-accent) 6%, transparent);
+}
+
+.history-tree-spinner {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border: 1.5px solid color-mix(in srgb, var(--tree-ink) 14%, transparent);
+  border-top-color: var(--tree-accent);
+  border-radius: 50%;
+  animation: history-tree-spin 0.8s linear infinite;
+}
+
+@keyframes history-tree-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ---------- 移动端：单列、触控目标充足、无横向溢出 ---------- */
+@media (max-width: 720px) {
+  .history-tree-toolbar {
+    padding: 10px;
+    border-radius: 12px;
+  }
+
+  .history-tree-search {
+    flex-basis: 100%;
+    min-height: 40px;
+  }
+
+  .history-tree-actions {
+    flex: 1 1 auto;
+  }
+
+  .history-tree-action {
+    flex: 1 1 0;
+    min-height: 40px;
+  }
+
+  .history-tree-era {
+    padding: 8px 8px 6px;
+    border-radius: 12px;
+  }
+
+  .history-tree-period-row {
+    min-height: 46px;
+    padding: 2px;
+  }
+
+  .history-tree-expand {
+    flex-basis: 40px;
+    width: 40px;
+    height: 40px;
+  }
+
+  .history-tree-period-main {
+    padding: 8px 2px;
+  }
+
+  .history-tree-period-title {
+    font-size: 15px;
+  }
+
+  .history-tree-star {
+    min-height: 36px;
+    padding: 0 10px;
+  }
+
+  .history-tree-period-body {
+    margin-left: 16px;
+    padding-left: 9px;
+  }
+
+  .history-tree-stage-row {
+    min-height: 42px;
+  }
+
+  .history-tree-stage-toggle {
+    flex-basis: 36px;
+    width: 36px;
+    height: 36px;
+  }
+
+  .history-tree-stage-title {
+    padding: 6px 2px;
+  }
+
+  .history-tree-events {
+    margin-left: 10px;
+    padding-left: 7px;
+  }
+
+  .history-tree-event {
+    min-height: 40px;
+    padding: 8px 6px;
+    gap: 8px;
+  }
+
+  .history-tree-event-year {
+    min-width: 68px;
+    font-size: 10px;
+  }
+
+  .history-tree-rel-toggle {
+    min-height: 36px;
+    padding: 0 9px;
+  }
+
+  .history-tree-relations {
+    padding: 8px;
+  }
+
+  .history-tree-rel-node,
+  .history-tree-rel-current {
+    min-height: 32px;
+  }
+
+  .history-tree-inline-action {
+    min-height: 36px;
+  }
+
+  .history-tree-hint-chip {
+    min-height: 34px;
+  }
+}
+
+@media (max-width: 420px) {
+  .history-tree-event-relcount {
+    display: none;
+  }
+
+  .history-tree-period-main {
+    gap: 2px 6px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .history-tree *,
+  .history-tree *::before,
+  .history-tree *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}

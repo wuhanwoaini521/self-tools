@@ -72,6 +72,7 @@ mod tests {
             } else {
                 NewsAnalysisStatus::Pending
             },
+            topic_id: None,
         }
     }
 

@@ -1,9 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
   briefDateShortLabel,
+  formatNewsClusterSummary,
   formatNewsScore,
+  isNewsTopicGroup,
   newsScoreTone,
+  newsTopicBadgeLabel,
   recentUtcDates,
+  resolveNewsGroupScore,
+  sortNewsTopicMembers,
 } from "./newsView";
 
 describe("News 评分展示语义", () => {
@@ -45,5 +50,37 @@ describe("每日简报日期辅助", () => {
   it("日期短标签：今天 / 月日", () => {
     expect(briefDateShortLabel("2026-12-25", "2026-12-25")).toBe("今天");
     expect(briefDateShortLabel("2026-12-24", "2026-12-25")).toBe("12/24");
+  });
+});
+
+describe("主题组展示", () => {
+  it("单条组无徽标，多条组显示 N 家在报", () => {
+    expect(newsTopicBadgeLabel({ member_count: 1, source_count: 1 })).toBeNull();
+    expect(newsTopicBadgeLabel({})).toBeNull();
+    expect(isNewsTopicGroup({ member_count: 3 })).toBe(true);
+    expect(newsTopicBadgeLabel({ member_count: 3, source_count: 2 })).toBe(
+      "2 家在报",
+    );
+  });
+
+  it("组分数优先 group_score，缺失回退代表分数", () => {
+    expect(resolveNewsGroupScore({ group_score: 8, score: 7 })).toBe(8);
+    expect(resolveNewsGroupScore({ group_score: null, score: 7 })).toBe(7);
+    expect(resolveNewsGroupScore({})).toBeNull();
+  });
+
+  it("成员排序：代表置顶，其余按分数降序未评分靠后", () => {
+    const sorted = sortNewsTopicMembers([
+      { id: 1, score: 9 },
+      { id: 2, score: null },
+      { id: 3, score: 7, is_representative: true },
+      { id: 4, score: 8 },
+    ]);
+    expect(sorted.map((member) => member.id)).toEqual([3, 1, 4, 2]);
+  });
+
+  it("聚类摘要全 0 不制造噪音", () => {
+    expect(formatNewsClusterSummary({ created_topics: 0, joined_topics: 0 })).toBe("");
+    expect(formatNewsClusterSummary({ created_topics: 2, joined_topics: 3 })).toContain("2 组");
   });
 });

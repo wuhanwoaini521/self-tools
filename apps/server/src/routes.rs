@@ -68,6 +68,7 @@ pub fn router(
     news: Arc<devtoolbox_application::news::NewsService>,
     news_ingest: Arc<dyn devtoolbox_application::news::NewsIngestPort>,
     news_analysis: Arc<devtoolbox_application::news::NewsAnalysisService>,
+    news_cluster: Arc<devtoolbox_application::news::NewsClusteringService>,
     // 学习板用例服务（与桌面端命令共用；数据在 config/study_boards.db）。
     study_board: Arc<devtoolbox_application::study_board::StudyBoardService>,
     // 跟读发音评分（V13 W2）：目标句由服务端查库，没有转写就没有分数。
@@ -602,6 +603,7 @@ pub fn router(
         // 网页端此前没有刷新入口（只有 Tauri 命令）—— 补上，与桌面端同一个用例。
         .route("/api/v1/news/refresh", post(crate::news_api::refresh))
         .route("/api/v1/news/analyze", post(crate::news_api::analyze))
+        .route("/api/v1/news/cluster", post(crate::news_api::cluster))
         .route("/api/v1/news/brief", get(crate::news_api::brief))
         .route("/api/v1/news/headlines", get(crate::news_api::headlines))
         .route("/api/v1/news/search", get(crate::news_api::search))
@@ -752,6 +754,7 @@ pub fn router(
         .layer(axum::Extension(import_tracker))
         .layer(axum::Extension(Arc::clone(&news_ingest)))
         .layer(axum::Extension(Arc::clone(&news_analysis)))
+        .layer(axum::Extension(Arc::clone(&news_cluster)))
         .layer(axum::Extension(study_board))
         .layer(axum::Extension(speaking))
         .layer(axum::Extension(mining))
@@ -1317,7 +1320,7 @@ mod tests {
                 Arc::clone(&learning_os),
             ),
         );
-        let (news_service, news_analysis) = news_service_and_analysis();
+        let (news_service, news_analysis, news_cluster) = news_service_and_analysis();
         router(
             service,
             learning,
@@ -1350,6 +1353,7 @@ mod tests {
                 ),
             )) as Arc<dyn devtoolbox_application::news::NewsIngestPort>,
             news_analysis,
+            news_cluster,
             Arc::clone(&test_core().study_board),
             Arc::clone(&test_core().speaking),
             Arc::clone(&test_core().mining),
@@ -1378,6 +1382,7 @@ mod tests {
     fn news_service_and_analysis() -> (
         Arc<devtoolbox_application::news::NewsService>,
         Arc<devtoolbox_application::news::NewsAnalysisService>,
+        Arc<devtoolbox_application::news::NewsClusteringService>,
     ) {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1406,12 +1411,17 @@ mod tests {
             settings_loader,
         ));
         let analysis = Arc::new(devtoolbox_application::news::NewsAnalysisService::new(
-            repository,
-            llm,
+            Arc::clone(&repository),
+            Arc::clone(&llm) as Arc<dyn devtoolbox_application::news::NewsAnalysisLlmPort>,
             rubrics,
             devtoolbox_application::news::NewsAnalysisConfig::default(),
         ));
-        (service, analysis)
+        let cluster = Arc::new(devtoolbox_application::news::NewsClusteringService::new(
+            repository,
+            llm,
+            devtoolbox_application::news::NewsClusterConfig::default(),
+        ));
+        (service, analysis, cluster)
     }
 
     /// 设置测试替身（不碰磁盘）。
@@ -3600,6 +3610,27 @@ mod tests {
         assert_eq!(body["status"], "not_configured");
         assert_eq!(body["configured"], false);
         assert_eq!(body["analyzed"], 0);
+    }
+
+    #[tokio::test]
+    async fn news_cluster_returns_stats_and_supports_rebuild() {
+        let app = test_router(false);
+        let (status, body) = post_json(&app, "/api/v1/news/cluster", &serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["processed"], 0);
+        assert_eq!(body["created_topics"], 0);
+        assert_eq!(body["joined_topics"], 0);
+        assert_eq!(body["ai_judged"], 0);
+        assert!(body["degraded_reasons"].is_object(), "{body}");
+
+        let (status, body) = post_json(
+            &app,
+            "/api/v1/news/cluster?rebuild=1",
+            &serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["processed"], 0);
     }
 
     #[tokio::test]

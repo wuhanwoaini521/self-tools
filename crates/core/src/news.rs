@@ -9,8 +9,7 @@
 //! - [`NewsSource`] —— 新闻源（系统维护 / 推荐，不是用户 RSS 订阅的分类）
 //! - [`NewsArticle`] —— 新闻文章
 //! - [`NewsCategory`] —— 新闻分类（产品语义）
-//! - `NewsTopic` —— 事件聚合 / Timeline / 多来源对照（**后续能力，暂不落契约**，
-//!   等真实用例出现再加，避免死类型）
+//! - [`NewsTopic`] —— 事件聚合 / Timeline / 多来源对照（同一事件多源报道归组）。
 //!
 //! 纯数据模型，无任何 I/O。**不含 `core::rss` 类型引用**（两个 context 只在
 //! 共享 `core::feed` 摄取契约处相遇）。
@@ -287,7 +286,36 @@ pub struct NewsArticle {
     pub analyzed_at: Option<i64>,
     /// 分析状态（增量评分只取 `Pending`）。
     pub analysis_status: NewsAnalysisStatus,
+    /// 主题组 id（事件聚合结果；未聚类为 `None`）。
+    pub topic_id: Option<i64>,
 }
+
+/// 同一事件的主题组（多源报道聚合）。
+///
+/// 组分数取组内最高文章分（`score`），`score_note` 解释口径；
+/// `members` 包含代表文章本身，查询层按 `topic_id` 实时聚合或由持久化缓存重建。
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewsTopic {
+    /// 主题组 id（持久化 `news_topics.id`；未聚类单条为合成负 id）。
+    pub id: i64,
+    /// 代表文章：组内最高分；并列取最新；无分取最新。
+    pub representative: NewsArticle,
+    /// 组分数：组内最高文章分（无评分为 `None`）。
+    pub score: Option<f64>,
+    /// 组分数口径说明。
+    pub score_note: String,
+    /// 组内文章数。
+    pub member_count: usize,
+    /// 组内来源数（按 `source_id` 去重）。
+    pub source_count: usize,
+    /// 组内最新发布时间。
+    pub latest_at: Option<i64>,
+    /// 组内成员（含代表文章）。
+    pub members: Vec<NewsArticle>,
+}
+
+/// 同一事件合并的时间窗（72 小时）；超出不合并。
+pub const NEWS_TOPIC_TIME_WINDOW_SECONDS: i64 = 72 * 3_600;
 
 /// 一个推荐新闻源（**系统 seed / 候选**，不是用户 RSS 订阅）。
 ///

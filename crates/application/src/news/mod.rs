@@ -14,18 +14,21 @@
 
 pub mod analysis;
 pub mod brief;
+pub mod cluster;
 pub mod ports;
 pub mod rubric;
 pub mod service;
 pub mod sort;
+pub mod topic;
 
 pub use analysis::{
     NewsAnalysisConfig, NewsAnalysisLlmPort, NewsAnalysisReport, NewsAnalysisResult,
     NewsAnalysisRunStatus, NewsAnalysisService, parse_analysis_response,
 };
 pub use brief::{BriefConfig, BriefItem, BriefSection, NewsBrief, select_brief};
+pub use cluster::{NewsClusterConfig, NewsClusterReport, NewsClusteringService};
 pub use devtoolbox_core::news::{
-    NewsAnalysisStatus, NewsArticle, NewsCategory, NewsSort, NewsSource, NewsSourceType,
+    NewsAnalysisStatus, NewsArticle, NewsCategory, NewsSort, NewsSource, NewsSourceType, NewsTopic,
     RecommendedSource, recommended_sources,
 };
 pub use ports::{
@@ -34,6 +37,11 @@ pub use ports::{
 };
 pub use rubric::{NewsRubricStore, default_rubric};
 pub use service::{NewsIngestService, NewsService};
+pub use topic::{
+    TopicPairMatch, TopicSimilarityTier, article_similarity, build_topic, group_articles_by_topic,
+    match_articles, normalize_title, normalize_url, sort_topics, title_similarity,
+    within_time_window,
+};
 
 #[cfg(test)]
 mod tests;

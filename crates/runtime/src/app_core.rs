@@ -76,6 +76,8 @@ pub struct AppCore {
     pub news_service: Arc<NewsService>,
     /// AI 评分服务（手动 `POST /api/v1/news/analyze` 与 ingest 后异步触发共用）。
     pub news_analysis: Arc<devtoolbox_application::news::NewsAnalysisService>,
+    /// 主题聚类服务（analyze 后自动触发、`POST /api/v1/news/cluster` 手动触发）。
+    pub news_cluster: Arc<devtoolbox_application::news::NewsClusteringService>,
     pub news: Arc<dyn NewsPort>,
     pub rss_service: Arc<devtoolbox_application::rss::RssService>,
     pub rss_ingest: Arc<dyn devtoolbox_application::rss::RssIngestPort>,
@@ -211,21 +213,30 @@ impl AppCore {
         if let Err(error) = news_rubrics.ensure_defaults() {
             eprintln!("[news] rubric defaults unavailable: {error}");
         }
-        let news_analysis = Arc::new(devtoolbox_application::news::NewsAnalysisService::new(
+        let news_llm: Arc<dyn devtoolbox_application::news::NewsAnalysisLlmPort> = Arc::new(
+            crate::news_analysis::NewsLlmAdapter::new(client.clone(), Arc::clone(&settings_loader)),
+        );
+        let news_cluster = Arc::new(devtoolbox_application::news::NewsClusteringService::new(
             Arc::clone(&news_repository),
-            Arc::new(crate::news_analysis::NewsLlmAdapter::new(
-                client.clone(),
-                Arc::clone(&settings_loader),
-            )),
-            news_rubrics,
-            devtoolbox_application::news::NewsAnalysisConfig::from_env(),
+            Arc::clone(&news_llm),
+            devtoolbox_application::news::NewsClusterConfig::default(),
         ));
+        let news_analysis = Arc::new(
+            devtoolbox_application::news::NewsAnalysisService::new(
+                Arc::clone(&news_repository),
+                Arc::clone(&news_llm),
+                news_rubrics,
+                devtoolbox_application::news::NewsAnalysisConfig::from_env(),
+            )
+            .with_cluster(Arc::clone(&news_cluster)),
+        );
         let news_ingest: Arc<dyn NewsIngestPort> = Arc::new(
             devtoolbox_application::news::NewsIngestService::new(
                 Arc::clone(&news_service),
                 crate::composition::FeedFetcherAdapter::new(client.clone()),
             )
-            .with_analysis(Arc::clone(&news_analysis)),
+            .with_analysis(Arc::clone(&news_analysis))
+            .with_cluster(Arc::clone(&news_cluster)),
         );
         let rss_service = Arc::new(devtoolbox_application::rss::RssService::new(Arc::clone(
             &rss_repository,
@@ -399,6 +410,7 @@ impl AppCore {
             job_events,
             news_service,
             news_analysis,
+            news_cluster,
             news,
             rss_service,
             rss_ingest,

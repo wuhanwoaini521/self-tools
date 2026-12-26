@@ -75,6 +75,7 @@ impl FakeNewsPort {
             tags: Vec::new(),
             analyzed_at: None,
             analysis_status: devtoolbox_core::news::NewsAnalysisStatus::Pending,
+            topic_id: None,
         });
         port.articles.push(NewsArticle {
             id: 12,
@@ -95,6 +96,7 @@ impl FakeNewsPort {
             tags: Vec::new(),
             analyzed_at: None,
             analysis_status: devtoolbox_core::news::NewsAnalysisStatus::Pending,
+            topic_id: None,
         });
         port
     }

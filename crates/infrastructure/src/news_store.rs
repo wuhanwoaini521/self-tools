@@ -23,7 +23,7 @@ use devtoolbox_core::news::{
 };
 
 /// 当前 schema 版本（新增列时递增并补非破坏性迁移）。
-pub const NEWS_SCHEMA_VERSION: u32 = 2;
+pub const NEWS_SCHEMA_VERSION: u32 = 3;
 
 /// 当前 Unix 秒。
 /// 上一版目录里的死源 → 新目录里已实测可用的替代源。
@@ -139,7 +139,8 @@ pub fn news_now() -> i64 {
 const ARTICLE_SELECT: &str =
     "SELECT a.id, a.source_id, s.name, a.guid, a.url, a.title, a.author, a.image_url,
             a.published_at, a.summary, a.is_read, a.starred,
-            a.score, a.reason, a.one_liner, a.tags, a.analyzed_at, a.analysis_status
+            a.score, a.reason, a.one_liner, a.tags, a.analyzed_at, a.analysis_status,
+            a.topic_id
      FROM news_articles a JOIN news_sources s ON s.id = a.source_id";
 
 /// LIKE 通配符转义（`%` `_` `\`）。
@@ -179,6 +180,7 @@ fn article_from_row(row: &rusqlite::Row<'_>) -> NewsArticle {
             .unwrap_or(None)
             .and_then(|raw| NewsAnalysisStatus::from_id(&raw))
             .unwrap_or_default(),
+        topic_id: row.get(18).unwrap_or(None),
     }
 }
 
@@ -210,6 +212,7 @@ impl NewsRepository {
         repository.ensure_schema()?;
         repository.migrate_health_columns()?;
         repository.migrate_analysis_columns()?;
+        repository.migrate_topic_columns()?;
         repository.seed_sources()?;
         repository.repair_outdated_seeded_sources()?;
         repository.write_version()?;
@@ -251,10 +254,33 @@ impl NewsRepository {
                     tags TEXT NOT NULL DEFAULT '[]',
                     analyzed_at INTEGER,
                     analysis_status TEXT NOT NULL DEFAULT 'pending',
+                    topic_id INTEGER,
                     UNIQUE (source_id, guid)
                 );
                 CREATE INDEX IF NOT EXISTS idx_news_articles_published
                     ON news_articles(source_id, published_at DESC);
+                CREATE TABLE IF NOT EXISTS news_topics (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    representative_article_id INTEGER NOT NULL,
+                    score REAL,
+                    score_note TEXT NOT NULL DEFAULT '',
+                    member_count INTEGER NOT NULL DEFAULT 1,
+                    source_count INTEGER NOT NULL DEFAULT 1,
+                    latest_at INTEGER,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS news_topic_verdicts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    topic_id INTEGER NOT NULL,
+                    article_id INTEGER NOT NULL,
+                    candidate_id INTEGER NOT NULL,
+                    same_event INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    UNIQUE (article_id, candidate_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_news_topic_verdicts_topic
+                    ON news_topic_verdicts(topic_id);
                 CREATE TABLE IF NOT EXISTS schema_meta (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
@@ -341,6 +367,31 @@ impl NewsRepository {
             .execute(
                 "CREATE INDEX IF NOT EXISTS idx_news_articles_analysis_status
                  ON news_articles(analysis_status)",
+                [],
+            )
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
+        Ok(())
+    }
+
+    /// 老库补主题聚合列 + 表（幂等；新库由 schema 直接建好）。
+    fn migrate_topic_columns(&self) -> Result<(), InfrastructureError> {
+        let columns: Vec<String> = self
+            .connection
+            .prepare("PRAGMA table_info(news_articles)")
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?
+            .query_map([], |row| row.get(1))
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
+        if !columns.iter().any(|column| column == "topic_id") {
+            self.connection
+                .execute("ALTER TABLE news_articles ADD COLUMN topic_id INTEGER", [])
+                .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
+        }
+        self.connection
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_news_articles_topic_id
+                 ON news_articles(topic_id)",
                 [],
             )
             .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
@@ -613,12 +664,21 @@ impl NewsRepository {
         Ok(())
     }
 
-    /// 删除新闻源（文章级联删除）。
+    /// 删除新闻源（文章级联删除；清理无成员主题缓存）。
     pub fn delete_source(&self, source_id: i64) -> Result<(), InfrastructureError> {
         self.connection
             .execute("DELETE FROM news_sources WHERE id = ?1", [source_id])
-            .map(|_| ())
-            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
+        self.connection
+            .execute(
+                "DELETE FROM news_topics
+                 WHERE id NOT IN (
+                     SELECT DISTINCT topic_id FROM news_articles WHERE topic_id IS NOT NULL
+                 )",
+                [],
+            )
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -902,7 +962,6 @@ impl NewsRepository {
                 "{ARTICLE_SELECT}
                  WHERE COALESCE(a.published_at, a.analyzed_at) >= ?1
                    AND COALESCE(a.published_at, a.analyzed_at) < ?2
-                   AND {TITLE_DEDUP}
                  ORDER BY COALESCE(a.published_at, a.analyzed_at) DESC, a.id DESC
                  LIMIT ?3"
             ))
@@ -912,6 +971,192 @@ impl NewsRepository {
                 Ok(article_from_row(row))
             }),
         )
+    }
+
+    // -----------------------------------------------------------------------
+    // 主题聚类（news_topics / news_articles.topic_id / news_topic_verdicts）
+    // -----------------------------------------------------------------------
+
+    /// 未聚类文章（`topic_id IS NULL`），增量聚类入口。
+    pub fn unclustered_articles(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<NewsArticle>, InfrastructureError> {
+        let mut statement = self
+            .connection
+            .prepare(&format!(
+                "{ARTICLE_SELECT}
+                 WHERE a.topic_id IS NULL
+                 ORDER BY a.published_at IS NULL, a.published_at ASC, a.id ASC
+                 LIMIT ?1",
+            ))
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
+        Self::map_articles(statement.query_map([limit], |row| Ok(article_from_row(row))))
+    }
+
+    /// 已聚类文章（按 topic_id 重建成员）。
+    pub fn articles_with_topic(&self) -> Result<Vec<NewsArticle>, InfrastructureError> {
+        let mut statement = self
+            .connection
+            .prepare(&format!(
+                "{ARTICLE_SELECT}
+                 WHERE a.topic_id IS NOT NULL
+                 ORDER BY a.topic_id ASC, a.published_at DESC, a.id DESC",
+            ))
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
+        Self::map_articles(statement.query_map([], |row| Ok(article_from_row(row))))
+    }
+
+    /// 创建主题缓存行，返回 id。
+    pub fn create_topic(
+        &self,
+        topic: &devtoolbox_core::news::NewsTopic,
+    ) -> Result<i64, InfrastructureError> {
+        let now = news_now();
+        self.connection
+            .execute(
+                "INSERT INTO news_topics
+                     (representative_article_id, score, score_note, member_count, source_count,
+                      latest_at, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                rusqlite::params![
+                    topic.representative.id,
+                    topic.score,
+                    topic.score_note,
+                    topic.member_count as i64,
+                    topic.source_count as i64,
+                    topic.latest_at,
+                    now,
+                ],
+            )
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
+        Ok(self.connection.last_insert_rowid())
+    }
+
+    /// 更新主题缓存行（行缺失时按给定 id 补建，自愈旧库残留 topic_id）。
+    pub fn update_topic(
+        &self,
+        topic: &devtoolbox_core::news::NewsTopic,
+    ) -> Result<(), InfrastructureError> {
+        let now = news_now();
+        let changed = self
+            .connection
+            .execute(
+                "UPDATE news_topics
+                 SET representative_article_id = ?1, score = ?2, score_note = ?3,
+                     member_count = ?4, source_count = ?5, latest_at = ?6, updated_at = ?7
+                 WHERE id = ?8",
+                rusqlite::params![
+                    topic.representative.id,
+                    topic.score,
+                    topic.score_note,
+                    topic.member_count as i64,
+                    topic.source_count as i64,
+                    topic.latest_at,
+                    now,
+                    topic.id,
+                ],
+            )
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
+        if changed == 0 {
+            self.connection
+                .execute(
+                    "INSERT OR REPLACE INTO news_topics
+                         (id, representative_article_id, score, score_note, member_count,
+                          source_count, latest_at, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+                    rusqlite::params![
+                        topic.id,
+                        topic.representative.id,
+                        topic.score,
+                        topic.score_note,
+                        topic.member_count as i64,
+                        topic.source_count as i64,
+                        topic.latest_at,
+                        now,
+                    ],
+                )
+                .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// 文章归入主题。
+    pub fn assign_article_topic(
+        &self,
+        article_id: i64,
+        topic_id: i64,
+    ) -> Result<(), InfrastructureError> {
+        let changed = self
+            .connection
+            .execute(
+                "UPDATE news_articles SET topic_id = ?1 WHERE id = ?2",
+                rusqlite::params![topic_id, article_id],
+            )
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
+        if changed == 0 {
+            return Err(InfrastructureError::Sqlite(format!(
+                "news article {article_id} not found"
+            )));
+        }
+        Ok(())
+    }
+
+    /// 清空全部主题与文章 topic_id（全量重聚类入口）。
+    pub fn clear_topics(&self) -> Result<(), InfrastructureError> {
+        self.connection
+            .execute_batch(
+                "UPDATE news_articles SET topic_id = NULL WHERE topic_id IS NOT NULL;
+                 DELETE FROM news_topics;",
+            )
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))
+    }
+
+    /// 读取 AI 判定缓存（文章对规范化排序后查询）。
+    pub fn cached_topic_verdict(
+        &self,
+        article_id: i64,
+        candidate_id: i64,
+    ) -> Result<Option<bool>, InfrastructureError> {
+        let (left, right) = if article_id <= candidate_id {
+            (article_id, candidate_id)
+        } else {
+            (candidate_id, article_id)
+        };
+        self.connection
+            .query_row(
+                "SELECT same_event FROM news_topic_verdicts
+                 WHERE article_id = ?1 AND candidate_id = ?2",
+                rusqlite::params![left, right],
+                |row| Ok(row.get::<_, i64>(0)? != 0),
+            )
+            .optional()
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))
+    }
+
+    /// 写入 AI 判定缓存（随主题落库；同对覆盖更新）。
+    pub fn save_topic_verdict(
+        &self,
+        topic_id: i64,
+        article_id: i64,
+        candidate_id: i64,
+        same_event: bool,
+        judged_at: i64,
+    ) -> Result<(), InfrastructureError> {
+        let (left, right) = if article_id <= candidate_id {
+            (article_id, candidate_id)
+        } else {
+            (candidate_id, article_id)
+        };
+        self.connection
+            .execute(
+                "INSERT OR REPLACE INTO news_topic_verdicts
+                     (topic_id, article_id, candidate_id, same_event, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![topic_id, left, right, i64::from(same_event), judged_at],
+            )
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
+        Ok(())
     }
 
     /// 单条新闻（`news.get_article`）。
@@ -1555,6 +1800,94 @@ mod tests {
                 .is_err(),
             "未知源必须受控报错"
         );
+    }
+    #[test]
+    fn topic_clustering_persists_cache_and_clears_for_rebuild() {
+        let (_dir, repository) = open();
+        let source = repository
+            .insert_source("Wire", "https://wire.example/rss", NewsCategory::Tech, None)
+            .expect("insert source");
+        repository
+            .insert_articles(
+                source,
+                &[
+                    entry("a", "最高法发布未来五年规划", 1_800_000_000),
+                    entry("b", "最高法发布未来五年规划纲要", 1_800_000_100),
+                ],
+            )
+            .expect("insert");
+        let all = repository.query_articles(None, None, 10).expect("all");
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(|article| article.topic_id.is_none()));
+
+        let members = repository.unclustered_articles(10).expect("unclustered");
+        assert_eq!(members.len(), 2);
+        let topic = devtoolbox_application::news::build_topic(0, &members);
+        let topic_id = repository.create_topic(&topic).expect("create topic");
+        for article in &members {
+            repository
+                .assign_article_topic(article.id, topic_id)
+                .expect("assign");
+        }
+        repository
+            .save_topic_verdict(topic_id, members[0].id, members[1].id, true, 1_800_000_200)
+            .expect("save verdict");
+        assert_eq!(
+            repository
+                .cached_topic_verdict(members[1].id, members[0].id)
+                .expect("cached"),
+            Some(true)
+        );
+
+        let clustered = repository.articles_with_topic().expect("clustered");
+        assert_eq!(clustered.len(), 2);
+        assert!(
+            clustered
+                .iter()
+                .all(|article| article.topic_id == Some(topic_id))
+        );
+        let updated = devtoolbox_application::news::build_topic(topic_id, &clustered);
+        repository.update_topic(&updated).expect("update topic");
+        let stored_count: i64 = repository
+            .connection
+            .query_row(
+                "SELECT member_count FROM news_topics WHERE id = ?1",
+                [topic_id],
+                |row| row.get(0),
+            )
+            .expect("stored topic");
+        assert_eq!(stored_count, 2);
+        assert!(
+            repository
+                .unclustered_articles(10)
+                .expect("unclustered")
+                .is_empty()
+        );
+
+        // 全量重聚类前清空主题：文章 topic_id 归零，AI 判定缓存保留。
+        repository.clear_topics().expect("clear topics");
+        assert_eq!(
+            repository.articles_with_topic().expect("clustered").len(),
+            0
+        );
+        assert_eq!(
+            repository
+                .unclustered_articles(10)
+                .expect("unclustered")
+                .len(),
+            2
+        );
+        assert_eq!(
+            repository
+                .cached_topic_verdict(members[0].id, members[1].id)
+                .expect("cached after clear"),
+            Some(true)
+        );
+        let topics: i64 = repository
+            .connection
+            .query_row("SELECT COUNT(*) FROM news_topics", [], |row| row.get(0))
+            .expect("topic count");
+        assert_eq!(topics, 0);
     }
 }
 

@@ -699,6 +699,7 @@ fn news_article_json(article: &devtoolbox_application::news::NewsArticle) -> ser
         "summary": article.summary,
         "is_read": article.is_read,
         "starred": article.starred,
+        "topic_id": article.topic_id,
     })
 }
 

@@ -236,6 +236,75 @@ pub trait NewsRepositoryPort: Send + Sync {
     ) -> Result<Vec<NewsArticle>, String> {
         Err("news brief is not supported by this repository".to_string())
     }
+
+    // ---- 主题去重聚合（NewsTopic；默认实现让纯读适配器继续编译） ----
+
+    /// 尚未聚类（`topic_id IS NULL`）的文章，增量聚类用。
+    fn unclustered_articles(&self, limit: i64) -> Result<Vec<NewsArticle>, String> {
+        let mut rows: Vec<NewsArticle> = self
+            .query_articles(None, None, i64::MAX)?
+            .into_iter()
+            .filter(|article| article.topic_id.is_none())
+            .collect();
+        rows.sort_by(|left, right| {
+            left.published_at
+                .unwrap_or(i64::MIN)
+                .cmp(&right.published_at.unwrap_or(i64::MIN))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        rows.truncate(limit.max(0) as usize);
+        Ok(rows)
+    }
+
+    /// 已有 `topic_id` 的文章（聚类时重建主题成员）。
+    fn articles_with_topic(&self) -> Result<Vec<NewsArticle>, String> {
+        Ok(self
+            .query_articles(None, None, i64::MAX)?
+            .into_iter()
+            .filter(|article| article.topic_id.is_some())
+            .collect())
+    }
+
+    /// 创建主题行，返回新 id。
+    fn create_topic(&self, _topic: &devtoolbox_core::news::NewsTopic) -> Result<i64, String> {
+        Err("news topic clustering is not supported by this repository".to_string())
+    }
+
+    /// 更新主题聚合缓存（代表文章 / 组分数 / 成员数 / 来源数 / 最新时间）。
+    fn update_topic(&self, _topic: &devtoolbox_core::news::NewsTopic) -> Result<(), String> {
+        Err("news topic clustering is not supported by this repository".to_string())
+    }
+
+    /// 把文章归入主题（写 `news_articles.topic_id`）。
+    fn assign_article_topic(&self, _article_id: i64, _topic_id: i64) -> Result<(), String> {
+        Err("news topic clustering is not supported by this repository".to_string())
+    }
+
+    /// 全量重聚类前清空主题与文章 `topic_id`。
+    fn clear_topics(&self) -> Result<(), String> {
+        Err("news topic clustering is not supported by this repository".to_string())
+    }
+
+    /// 读取 AI 主题判定缓存（按文章对，结果随主题落库）。
+    fn cached_topic_verdict(
+        &self,
+        _article_id: i64,
+        _candidate_id: i64,
+    ) -> Result<Option<bool>, String> {
+        Ok(None)
+    }
+
+    /// 写入 AI 主题判定缓存。
+    fn save_topic_verdict(
+        &self,
+        _topic_id: i64,
+        _article_id: i64,
+        _candidate_id: i64,
+        _same_event: bool,
+        _judged_at: i64,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------

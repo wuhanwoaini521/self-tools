@@ -29,10 +29,9 @@ import { explorationClient } from "../exploration/explorationClient";
 import { learningClient } from "../learning/learningClient";
 import { SaveToCollection } from "../learning/SaveToCollection";
 import { EnrichmentPanel } from "./EnrichmentPanel";
-import { HistoryLineage } from "./HistoryLineage";
 import { HistoryRiver } from "./HistoryRiver";
 import { HistoryStar } from "./HistoryStar";
-import { LINEAGE_LOAD_CONCURRENCY, mapWithConcurrency } from "./lineageLoad";
+import { HistoryTree } from "./HistoryTree";
 import { parseEvidenceNote } from "./evidenceText";
 import {
   HISTORY_VIEWS,
@@ -219,9 +218,6 @@ export function HistoryPage({
   const [periodCache, setPeriodCache] = useState<
     Record<string, SemanticPeriodDetail>
   >({});
-  const [lineageOpen, setLineageOpen] = useState(false);
-  const [lineageLoading, setLineageLoading] = useState(false);
-  const [openStageIndex, setOpenStageIndex] = useState<number | null>(null);
   const [selectedStory, setSelectedStory] =
     useState<SemanticStoryDetail | null>(null);
   const [drawer, setDrawer] = useState<DrawerState>(null);
@@ -233,8 +229,11 @@ export function HistoryPage({
   const [searching, setSearching] = useState(false);
   const periodIdsRef = useRef<Set<string>>(new Set());
   const selectedPeriodIdRef = useRef(selectedPeriodId);
-  const starPeriodRequestsRef = useRef<Set<string>>(new Set());
-  const [starPeriodErrors, setStarPeriodErrors] = useState<Record<string, string>>(
+  const periodRequestsRef = useRef<Set<string>>(new Set());
+  const [loadingPeriodIds, setLoadingPeriodIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [periodErrors, setPeriodErrors] = useState<Record<string, string>>(
     {},
   );
 
@@ -276,17 +275,23 @@ export function HistoryPage({
     },
     [setNotice],
   );
-  const ensureStarPeriod = useCallback(
+  const ensurePeriod = useCallback(
     (periodId: string) => {
       if (
         !periodId ||
         periodCache[periodId] ||
-        starPeriodRequestsRef.current.has(periodId)
+        periodRequestsRef.current.has(periodId)
       ) {
         return;
       }
-      starPeriodRequestsRef.current.add(periodId);
-      setStarPeriodErrors((current) => {
+      periodRequestsRef.current.add(periodId);
+      setLoadingPeriodIds((current) => {
+        if (current.has(periodId)) return current;
+        const next = new Set(current);
+        next.add(periodId);
+        return next;
+      });
+      setPeriodErrors((current) => {
         if (!(periodId in current)) return current;
         const next = { ...current };
         delete next[periodId];
@@ -297,9 +302,9 @@ export function HistoryPage({
         .then((raw) => {
           const detail = normalizePeriodDetail(raw);
           if (!detail?.period?.id) {
-            setStarPeriodErrors((current) => ({
+            setPeriodErrors((current) => ({
               ...current,
-              [periodId]: "未找到该朝代的星图数据。",
+              [periodId]: "未找到该朝代的数据。",
             }));
             return;
           }
@@ -311,11 +316,17 @@ export function HistoryPage({
         })
         .catch((cause) => {
           const message = errorMessage(cause);
-          setStarPeriodErrors((current) => ({ ...current, [periodId]: message }));
+          setPeriodErrors((current) => ({ ...current, [periodId]: message }));
           setNotice(message);
         })
         .finally(() => {
-          starPeriodRequestsRef.current.delete(periodId);
+          periodRequestsRef.current.delete(periodId);
+          setLoadingPeriodIds((current) => {
+            if (!current.has(periodId)) return current;
+            const next = new Set(current);
+            next.delete(periodId);
+            return next;
+          });
         });
     },
     [periodCache, setNotice],
@@ -358,7 +369,6 @@ export function HistoryPage({
             selectedPeriodIdRef.current !== eventPeriodId
           ) {
             setSelectedPeriodId(eventPeriodId);
-            setOpenStageIndex(null);
           }
           void learningClient.recordEvent({
             module: "history",
@@ -466,6 +476,12 @@ export function HistoryPage({
       ? periodDetail
       : (periodCache[selectedPeriod.id] ?? null)
     : null;
+  const treeDetails = useMemo(() => {
+    if (selectedDetail?.period?.id && !periodCache[selectedDetail.period.id]) {
+      return { ...periodCache, [selectedDetail.period.id]: selectedDetail };
+    }
+    return periodCache;
+  }, [periodCache, selectedDetail]);
   const stories =
     selectedPeriod && periodDetail?.period?.id === selectedPeriod.id
       ? periodDetail.stories
@@ -496,6 +512,31 @@ export function HistoryPage({
     persistView(next);
     setDrawer(null);
   }, []);
+  const openTreePeriodInRiver = useCallback(
+    (periodId: string) => {
+      setSelectedPeriodId(periodId);
+      persistPeriod(periodId);
+      changeView("river");
+    },
+    [changeView],
+  );
+  const openTreePeriodStar = useCallback(
+    (periodId: string) => {
+      setSelectedPeriodId(periodId);
+      persistPeriod(periodId);
+      changeView("star");
+    },
+    [changeView],
+  );
+  const openTreeEventInRiver = useCallback(
+    (periodId: string, eventId: string) => {
+      setSelectedPeriodId(periodId);
+      persistPeriod(periodId);
+      changeView("river");
+      void loadEvent(eventId);
+    },
+    [changeView, loadEvent],
+  );
   const eventYears = useMemo(() => {
     const map: Record<string, number | null | undefined> = {};
     for (const detail of Object.values(periodCache)) {
@@ -654,49 +695,8 @@ export function HistoryPage({
     };
   })();
 
-  const expandLineage = useCallback(async () => {
-    if (lineageOpen) {
-      setLineageOpen(false);
-      setOpenStageIndex(null);
-      return;
-    }
-    const missing = periods.filter((period) => !periodCache[period.id]);
-    // 先展开骨架/占位，保持朝代顺序稳定；各朝代返回后逐个写入缓存渐进渲染。
-    setLineageOpen(true);
-    if (!missing.length) return;
-    setLineageLoading(true);
-    let firstError = "";
-    try {
-      await mapWithConcurrency(
-        missing,
-        LINEAGE_LOAD_CONCURRENCY,
-        async (period) => {
-          try {
-            return {
-              periodId: period.id,
-              detail: normalizePeriodDetail(
-                await historyClient.periodDetail(period.id),
-              ),
-            };
-          } catch (cause) {
-            if (!firstError) firstError = errorMessage(cause);
-            return { periodId: period.id, detail: null };
-          }
-        },
-        (result) => {
-          if (!result.detail) return;
-          const key = result.detail.period?.id ?? result.periodId;
-          setPeriodCache((current) => ({
-            ...current,
-            [key]: result.detail as SemanticPeriodDetail,
-          }));
-        },
-      );
-    } finally {
-      setLineageLoading(false);
-    }
-    if (firstError) setNotice(firstError);
-  }, [lineageOpen, periods, periodCache, setNotice]);
+  const currentDrawerEventId =
+    drawer?.kind === "event" ? drawer.data.event.id : null;
 
   const geographyReturnAction = onReturnToGeography ? (
     <button type="button" className="history-v2-return-map" onClick={onReturnToGeography}>
@@ -840,7 +840,6 @@ export function HistoryPage({
               selectedDetail={selectedDetail}
               onSelectPeriod={(id) => {
                 setSelectedPeriodId(id);
-                setOpenStageIndex(null);
                 setDrawer(null);
               }}
               onOpenEvent={(id) => void loadEvent(id)}
@@ -850,12 +849,12 @@ export function HistoryPage({
             <HistoryStar
               periods={periods}
               details={periodCache}
-              periodErrors={starPeriodErrors}
-              onEnsurePeriod={ensureStarPeriod}
+              selectedPeriodId={selectedPeriod?.id ?? ""}
+              periodErrors={periodErrors}
+              onEnsurePeriod={ensurePeriod}
               onOpenEvent={(id) => void loadEvent(id)}
               onOpenRiverPeriod={(id) => {
                 setSelectedPeriodId(id);
-                setOpenStageIndex(null);
                 persistPeriod(id);
                 changeView("river");
               }}
@@ -863,29 +862,17 @@ export function HistoryPage({
           ) : (
             <>
               {selectedPeriod ? (
-                <HistoryLineage
+                <HistoryTree
                   periods={periods}
-                  selectedId={selectedPeriod.id}
-                  openStageIndex={openStageIndex}
-                  lineageOpen={lineageOpen}
-                  lineageLoading={lineageLoading}
-                  details={periodCache}
-                  onSelectPeriod={(id) => {
-                    setSelectedPeriodId(id);
-                    setOpenStageIndex(null);
-                    setDrawer(null);
-                  }}
-                  onSelectStage={(periodId, stageIndex) => {
-                    setSelectedPeriodId(periodId);
-                    setOpenStageIndex((current) =>
-                      current === stageIndex && selectedPeriodId === periodId
-                        ? null
-                        : stageIndex,
-                    );
-                  }}
-                  onOpenEvent={(id) => void loadEvent(id)}
-                  onToggleLineage={() => void expandLineage()}
-                  onOpenPerson={(id) => void loadPerson(id)}
+                  selectedPeriodId={selectedPeriod.id}
+                  details={treeDetails}
+                  loadingPeriods={loadingPeriodIds}
+                  periodErrors={periodErrors}
+                  currentEventId={currentDrawerEventId}
+                  onEnsurePeriod={ensurePeriod}
+                  onSelectPeriod={openTreePeriodInRiver}
+                  onOpenStar={openTreePeriodStar}
+                  onOpenEvent={openTreeEventInRiver}
                 />
               ) : (
                 <div className="history-v2-state">没有可展示的历史时期。</div>

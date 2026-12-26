@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use devtoolbox_core::feed::{FetchedEntry, FetchedFeed};
-use devtoolbox_core::news::{NewsArticle, NewsCategory, NewsSource, NewsSourceType};
+use devtoolbox_core::news::{NewsArticle, NewsCategory, NewsSort, NewsSource, NewsSourceType};
 
 use crate::feed::{FeedFetchError, FeedFetchErrorKind, FeedFetcherPort};
 use crate::news::ports::{
@@ -25,8 +25,11 @@ use crate::news::{NewsIngestService, NewsService};
 struct FakeNewsStore {
     sources: Vec<NewsSource>,
     articles: Vec<NewsArticle>,
+    topics: HashMap<i64, devtoolbox_core::news::NewsTopic>,
+    verdicts: HashMap<(i64, i64), bool>,
     next_source_id: i64,
     next_article_id: i64,
+    next_topic_id: i64,
 }
 
 impl FakeNewsStore {
@@ -34,6 +37,7 @@ impl FakeNewsStore {
         Self {
             next_source_id: 1,
             next_article_id: 1,
+            next_topic_id: 1,
             ..Self::default()
         }
     }
@@ -283,6 +287,7 @@ impl FakeNewsRepository {
                 tags: Vec::new(),
                 analyzed_at: None,
                 analysis_status: devtoolbox_core::news::NewsAnalysisStatus::Pending,
+                topic_id: None,
             });
             inserted += 1;
         }
@@ -505,6 +510,99 @@ impl NewsRepositoryPort for FakeNewsRepository {
         });
         rows.truncate(limit.max(0) as usize);
         Ok(rows)
+    }
+
+    fn unclustered_articles(&self, limit: i64) -> Result<Vec<NewsArticle>, String> {
+        let state = self.lock();
+        let mut rows: Vec<NewsArticle> = state
+            .articles
+            .iter()
+            .filter(|article| article.topic_id.is_none())
+            .cloned()
+            .collect();
+        rows.sort_by(|left, right| {
+            left.published_at
+                .unwrap_or(i64::MIN)
+                .cmp(&right.published_at.unwrap_or(i64::MIN))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        rows.truncate(limit.max(0) as usize);
+        Ok(rows)
+    }
+
+    fn articles_with_topic(&self) -> Result<Vec<NewsArticle>, String> {
+        Ok(self
+            .lock()
+            .articles
+            .iter()
+            .filter(|article| article.topic_id.is_some())
+            .cloned()
+            .collect())
+    }
+
+    fn create_topic(&self, topic: &devtoolbox_core::news::NewsTopic) -> Result<i64, String> {
+        let mut state = self.lock();
+        let id = state.next_topic_id;
+        state.next_topic_id += 1;
+        let mut stored = topic.clone();
+        stored.id = id;
+        state.topics.insert(id, stored);
+        Ok(id)
+    }
+
+    fn update_topic(&self, topic: &devtoolbox_core::news::NewsTopic) -> Result<(), String> {
+        self.lock().topics.insert(topic.id, topic.clone());
+        Ok(())
+    }
+
+    fn assign_article_topic(&self, article_id: i64, topic_id: i64) -> Result<(), String> {
+        let mut state = self.lock();
+        let article = state
+            .articles
+            .iter_mut()
+            .find(|article| article.id == article_id)
+            .ok_or_else(|| format!("news article {article_id} not found"))?;
+        article.topic_id = Some(topic_id);
+        Ok(())
+    }
+
+    fn clear_topics(&self) -> Result<(), String> {
+        let mut state = self.lock();
+        for article in &mut state.articles {
+            article.topic_id = None;
+        }
+        state.topics.clear();
+        Ok(())
+    }
+
+    fn cached_topic_verdict(
+        &self,
+        article_id: i64,
+        candidate_id: i64,
+    ) -> Result<Option<bool>, String> {
+        let key = if article_id <= candidate_id {
+            (article_id, candidate_id)
+        } else {
+            (candidate_id, article_id)
+        };
+        Ok(self.lock().verdicts.get(&key).copied())
+    }
+
+    fn save_topic_verdict(
+        &self,
+        _topic_id: i64,
+        article_id: i64,
+        candidate_id: i64,
+        same_event: bool,
+        _judged_at: i64,
+    ) -> Result<(), String> {
+        let key = if article_id <= candidate_id {
+            (article_id, candidate_id)
+        } else {
+            (candidate_id, article_id)
+        };
+        self.lock().verdicts.insert(key, same_event);
+        Ok(())
     }
 }
 
@@ -1065,10 +1163,263 @@ fn brief_service_filters_by_date_marks_relaxed_and_rejects_invalid_date() {
     assert!(tech_section.relaxed);
     assert_eq!(tech_section.items.len(), 2);
     assert!(!tech_section.items[0].relaxed);
-    assert_eq!(tech_section.items[0].article.title, "高分科技");
+    assert_eq!(tech_section.items[0].topic.representative.title, "高分科技");
     assert!(tech_section.items[1].relaxed);
     assert_eq!(
         service.brief(Some("2024-02-30")).expect_err("invalid date"),
         NewsError::InvalidDate("invalid date (expected YYYY-MM-DD): 2024-02-30".to_string())
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 主题去重聚合（聚类 + 缓存 + AI 降级 + brief 按组配额）
+// ---------------------------------------------------------------------------
+
+fn seed_scored(
+    store: &FakeNewsRepository,
+    source_id: i64,
+    entries: &[(&str, &str, Option<i64>, Option<f64>)],
+) -> Vec<i64> {
+    let fetched: Vec<FetchedEntry> = entries
+        .iter()
+        .map(|(guid, title, published_at, _)| FetchedEntry {
+            guid: (*guid).to_string(),
+            url: format!("https://example.com/{guid}"),
+            title: (*title).to_string(),
+            author: Some("Desk".to_string()),
+            image_url: None,
+            published_at: *published_at,
+            summary: Some("summary".to_string()),
+        })
+        .collect();
+    store.seed_articles(source_id, &fetched);
+    let mut ids = Vec::new();
+    let mut state = store.lock();
+    for (guid, _, _, score) in entries {
+        if let Some(article) = state
+            .articles
+            .iter_mut()
+            .find(|article| article.guid == *guid)
+        {
+            article.score = *score;
+            if score.is_some() {
+                article.analysis_status = devtoolbox_core::news::NewsAnalysisStatus::Analyzed;
+            }
+            ids.push(article.id);
+        }
+    }
+    ids
+}
+
+fn cluster_service(
+    store: &Arc<FakeNewsRepository>,
+    llm: Arc<ScriptedNewsLlm>,
+) -> crate::news::cluster::NewsClusteringService {
+    crate::news::cluster::NewsClusteringService::new(
+        Arc::clone(store) as Arc<dyn NewsRepositoryPort>,
+        llm,
+        crate::news::cluster::NewsClusterConfig::default(),
+    )
+}
+
+#[test]
+fn clustering_groups_same_event_incrementally_and_brief_counts_groups() {
+    let store = Arc::new(FakeNewsRepository::new());
+    let tech = store.seed_source("IT之家", "https://ithome.example/rss", NewsCategory::Tech);
+    let wire = store.seed_source("中新网", "https://wire.example/rss", NewsCategory::Tech);
+    let day = 1_709_164_800;
+    let ids = seed_scored(
+        &store,
+        tech,
+        &[("a", "最高法发布未来五年规划", Some(day + 3_600), Some(7.0))],
+    );
+    let ids_b = seed_scored(
+        &store,
+        wire,
+        &[(
+            "b",
+            "最高法发布未来五年规划纲要",
+            Some(day + 7_200),
+            Some(8.0),
+        )],
+    );
+    let llm = Arc::new(ScriptedNewsLlm::new(false, vec![]));
+    let cluster = cluster_service(&store, Arc::clone(&llm));
+    let report = block_on(cluster.cluster_pending(false)).expect("cluster");
+    assert_eq!(report.processed, 2);
+    assert_eq!(report.created_topics, 1);
+    assert_eq!(report.joined_topics, 1);
+    assert_eq!(llm.calls(), 0, "高相似不需要 AI");
+
+    let articles = store.lock().articles.clone();
+    assert_eq!(articles[0].topic_id, articles[1].topic_id);
+    assert!(articles[0].topic_id.is_some());
+
+    // 增量：已聚类不再处理。
+    let second = block_on(cluster.cluster_pending(false)).expect("second");
+    assert_eq!(second.processed, 0);
+
+    // 查询聚合：同事件一组，代表取最高分 8.0，来源数 2。
+    let service = service(&store);
+    let topics = service
+        .latest_topics(10, NewsSort::Score)
+        .expect("latest topics");
+    assert_eq!(topics.len(), 1);
+    let topic = &topics[0];
+    assert_eq!(topic.representative.id, ids_b[0]);
+    assert_eq!(topic.score, Some(8.0));
+    assert_eq!(topic.member_count, 2);
+    assert_eq!(topic.source_count, 2);
+    assert_eq!(topic.members.len(), 2);
+    assert!(topic.members.iter().any(|m| m.id == ids[0]));
+
+    // brief 配额按组计：同事件只占一席。
+    let brief = service.brief(Some("2024-02-29")).expect("brief");
+    assert_eq!(brief.total, 1, "同事件多源只占一席");
+    let section = brief
+        .sections
+        .iter()
+        .find(|section| section.category == NewsCategory::Tech)
+        .expect("tech section");
+    assert_eq!(section.items.len(), 1);
+    assert_eq!(section.items[0].topic.member_count, 2);
+    assert_eq!(section.items[0].topic.representative.id, ids_b[0]);
+}
+
+#[test]
+fn clustering_uses_ai_candidate_cache_without_repeating_tokens() {
+    let store = Arc::new(FakeNewsRepository::new());
+    let first = store.seed_source("A", "https://a.example/rss", NewsCategory::General);
+    let second = store.seed_source("B", "https://b.example/rss", NewsCategory::General);
+    seed_scored(
+        &store,
+        first,
+        &[(
+            "a",
+            "最高法发布未来五年规划",
+            Some(1_800_000_000),
+            Some(6.0),
+        )],
+    );
+    seed_scored(
+        &store,
+        second,
+        &[(
+            "b",
+            "最高法：司法改革五年规划纲要发布",
+            Some(1_800_003_600),
+            Some(6.0),
+        )],
+    );
+    let llm = Arc::new(ScriptedNewsLlm::new(
+        true,
+        vec![Ok(
+            r#"{"results":[{"pair":1,"same_event":true}]}"#.to_string()
+        )],
+    ));
+    let cluster = cluster_service(&store, Arc::clone(&llm));
+    let report = block_on(cluster.cluster_pending(false)).expect("cluster");
+    assert_eq!(report.created_topics, 1);
+    assert_eq!(report.joined_topics, 1);
+    assert_eq!(report.ai_judged, 1);
+    assert_eq!(llm.calls(), 1);
+    let topic_ids: Vec<Option<i64>> = store
+        .lock()
+        .articles
+        .iter()
+        .map(|article| article.topic_id)
+        .collect();
+    assert_eq!(topic_ids[0], topic_ids[1], "AI 判定同一事件应归组");
+
+    // 全量重聚类：AI 判定结果缓存在库，不再调用模型。
+    let rebuild = block_on(cluster.cluster_pending(true)).expect("rebuild");
+    assert_eq!(rebuild.processed, 2);
+    assert_eq!(rebuild.created_topics, 1);
+    assert_eq!(rebuild.joined_topics, 1);
+    assert_eq!(rebuild.ai_judged, 0);
+    assert!(rebuild.ai_cache_hits >= 1);
+    assert_eq!(llm.calls(), 1, "缓存命中不得重复烧 token");
+}
+
+#[test]
+fn clustering_degrades_when_ai_unconfigured_or_response_invalid() {
+    for (configured, response, expected_reason) in [
+        (false, None, "not_configured"),
+        (true, Some(Ok("不是 JSON".to_string())), "parse_failed"),
+        (true, Some(Err("provider down".to_string())), "call_failed"),
+    ] {
+        let store = Arc::new(FakeNewsRepository::new());
+        let first = store.seed_source("A", "https://a.example/rss", NewsCategory::General);
+        let second = store.seed_source("B", "https://b.example/rss", NewsCategory::General);
+        seed_scored(
+            &store,
+            first,
+            &[(
+                "a",
+                "最高法发布未来五年规划",
+                Some(1_800_000_000),
+                Some(6.0),
+            )],
+        );
+        seed_scored(
+            &store,
+            second,
+            &[(
+                "b",
+                "最高法：司法改革五年规划纲要发布",
+                Some(1_800_003_600),
+                Some(6.0),
+            )],
+        );
+        let llm = Arc::new(ScriptedNewsLlm::new(
+            configured,
+            response.into_iter().collect(),
+        ));
+        let cluster = cluster_service(&store, Arc::clone(&llm));
+        let report = block_on(cluster.cluster_pending(false)).expect("cluster degrades");
+        assert_eq!(report.processed, 2);
+        assert_eq!(report.created_topics, 2, "中间档 AI 不可用时保守不合并");
+        assert_eq!(report.joined_topics, 0);
+        assert_eq!(report.ai_judged, 0);
+        assert_eq!(report.ai_degraded, 1);
+        assert_eq!(report.degraded_reasons.get(expected_reason), Some(&1));
+        if !configured {
+            assert_eq!(llm.calls(), 0);
+        }
+    }
+}
+
+#[test]
+fn auto_cluster_runs_after_analysis_batch() {
+    let store = Arc::new(FakeNewsRepository::new());
+    let source = store.seed_source("Wire", "https://wire.example/rss", NewsCategory::General);
+    store.seed_articles(
+        source,
+        &[
+            entry("a", "最高法发布未来五年规划", 1_800_000_000),
+            entry("b", "最高法发布未来五年规划纲要", 1_800_000_100),
+        ],
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let llm = Arc::new(ScriptedNewsLlm::new(
+        true,
+        vec![
+            Ok(r#"{"score": 8, "reason": "r", "one_liner": "o", "tags": []}"#.to_string()),
+            Ok(r#"{"score": 7, "reason": "r", "one_liner": "o", "tags": []}"#.to_string()),
+        ],
+    ));
+    let cluster_llm = Arc::new(ScriptedNewsLlm::new(false, vec![]));
+    let cluster = Arc::new(cluster_service(&store, cluster_llm));
+    let analysis = analysis_service(&store, Arc::clone(&llm), dir.path()).with_cluster(cluster);
+    let report = block_on(analysis.analyze_pending(None)).expect("analyze");
+    assert_eq!(report.analyzed, 2);
+    let topics = store.lock().topics.len();
+    assert_eq!(topics, 1, "analyze 完成后自动聚类");
+    assert!(
+        store
+            .lock()
+            .articles
+            .iter()
+            .all(|article| article.topic_id.is_some())
     );
 }

@@ -21,8 +21,37 @@ import type { NewsSort } from "./newsView";
 
 export type NewsAnalysisStatus = "pending" | "analyzed" | "failed";
 
-/** 列表文章：在既有 NewsArticle 上补 AI 评分字段（旧桌面命令缺省时按待评处理）。 */
-export interface NewsArticleWithAnalysis extends NewsArticle {
+/** 主题组内的单条报道（`news_api::topic_member_json`）。 */
+export interface NewsTopicMember {
+  id: number;
+  source: string;
+  source_id: number;
+  title: string;
+  url: string;
+  score?: number | null;
+  published_at?: number | null;
+  one_liner?: string | null;
+  is_representative?: boolean;
+}
+
+/**
+ * 主题组附加字段（headlines / brief 每条均为组形态）。
+ *
+ * 全部可选：旧数据、桌面端旧命令或未聚类单条文章没有这些字段，
+ * 前端按 `member_count = 1` 的单条组兼容处理。
+ */
+export interface NewsTopicFields {
+  topic_id?: number | null;
+  member_count?: number;
+  source_count?: number;
+  group_score?: number | null;
+  score_note?: string | null;
+  latest_at?: number | null;
+  members?: NewsTopicMember[];
+}
+
+/** 列表文章：在既有 NewsArticle 上补 AI 评分字段与主题组字段（旧桌面命令缺省时按待评 / 单条处理）。 */
+export interface NewsArticleWithAnalysis extends NewsArticle, NewsTopicFields {
   score?: number | null;
   reason?: string | null;
   one_liner?: string | null;
@@ -42,8 +71,19 @@ export interface NewsAnalyzeReport {
   message: string;
 }
 
-/** 简报条目（与 `news_api::brief` 的 items 字段逐项对齐）。 */
-export interface NewsBriefItem {
+/** `POST /api/v1/news/cluster[?rebuild=1]` 报告。 */
+export interface NewsClusterReport {
+  processed: number;
+  created_topics: number;
+  joined_topics: number;
+  ai_judged: number;
+  ai_cache_hits: number;
+  ai_degraded: number;
+  degraded_reasons: Record<string, number>;
+}
+
+/** 简报条目（与 `news_api::brief` 的 items 字段逐项对齐，主题组形态）。 */
+export interface NewsBriefItem extends NewsTopicFields {
   id: number;
   score: number | null;
   title: string;
@@ -179,6 +219,8 @@ export interface NewsClient {
   fetchArticle(url: string): Promise<string>;
   /** 触发一批 AI 增量评分（未配置返回 not_configured 报告而非报错）。 */
   analyze(limit?: number): Promise<NewsAnalyzeReport>;
+  /** 触发主题聚类（缺省增量；`rebuild=true` 全量重聚类）。 */
+  cluster(rebuild?: boolean): Promise<NewsClusterReport>;
   /** 每日简报（缺省 = 当前 UTC 日）。 */
   brief(date?: string): Promise<NewsBrief>;
 }
@@ -239,6 +281,14 @@ export function createNewsClient(
         method: "POST",
         body: JSON.stringify(limit && limit > 0 ? { limit } : {}),
       }),
+    cluster: (rebuild) =>
+      fetchJson<NewsClusterReport>(
+        `/api/v1/news/cluster${rebuild ? "?rebuild=1" : ""}`,
+        {
+          method: "POST",
+          body: JSON.stringify({}),
+        },
+      ),
     brief: (date) =>
       fetchJson<NewsBrief>(
         `/api/v1/news/brief${date ? `?date=${encodeURIComponent(date)}` : ""}`,

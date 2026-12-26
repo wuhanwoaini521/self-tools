@@ -16,7 +16,7 @@
 //! - 不足时放宽阈值补齐（仍未评分/低分文章），逐条标注 `relaxed: true`，
 //!   对应分类小节与顶层也标记 `relaxed`，避免把低分补位伪装成达标新闻。
 
-use devtoolbox_core::news::{NewsArticle, NewsCategory, NewsSort};
+use devtoolbox_core::news::{NewsCategory, NewsSort, NewsTopic};
 
 use crate::news::sort::compare_articles;
 
@@ -43,10 +43,10 @@ impl Default for BriefConfig {
     }
 }
 
-/// 简报中的一条（`relaxed` 表示低于阈值/未评分补位）。
+/// 简报中的一条（主题组形态；`relaxed` 表示低于阈值/未评分补位）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct BriefItem {
-    pub article: NewsArticle,
+    pub topic: NewsTopic,
     pub relaxed: bool,
 }
 
@@ -186,14 +186,17 @@ fn is_primary(score: Option<f64>, threshold: f64) -> bool {
     score.is_some_and(|value| value >= threshold)
 }
 
-/// 按分类配额选 Top：主选 threshold 以上 -> 不足时放宽阈值补齐并标注。
+/// 按分类配额选 Top（以主题组计，同事件只占一席）：主选 threshold 以上 ->
+/// 不足时放宽阈值补齐并标注。
 pub fn select_brief(
-    mut candidates: Vec<(NewsCategory, NewsArticle)>,
+    mut candidates: Vec<(NewsCategory, NewsTopic)>,
     config: &BriefConfig,
 ) -> BriefSelection {
-    candidates.sort_by(|(_, left), (_, right)| compare_articles(left, right, NewsSort::Score));
-    let total_limit = config.total_limit.max(0);
-    let per_category_limit = config.per_category_limit.max(0);
+    candidates.sort_by(|(_, left), (_, right)| {
+        compare_articles(&left.representative, &right.representative, NewsSort::Score)
+    });
+    let total_limit = config.total_limit;
+    let per_category_limit = config.per_category_limit;
     let mut counts = [0usize; 5];
     let mut selected: Vec<(usize, bool)> = Vec::new();
     let mut used = vec![false; candidates.len()];
@@ -235,9 +238,9 @@ pub fn select_brief(
 
     let mut grouped: [Vec<BriefItem>; 5] = std::array::from_fn(|_| Vec::new());
     for (index, relaxed) in selected {
-        let (category, article) = &candidates[index];
+        let (category, topic) = &candidates[index];
         grouped[category_index(*category)].push(BriefItem {
-            article: article.clone(),
+            topic: topic.clone(),
             relaxed,
         });
     }
@@ -269,7 +272,8 @@ pub fn select_brief(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use devtoolbox_core::news::NewsAnalysisStatus;
+    use crate::news::topic::build_topic;
+    use devtoolbox_core::news::{NewsAnalysisStatus, NewsArticle};
 
     fn article(
         id: i64,
@@ -277,8 +281,8 @@ mod tests {
         title: &str,
         published_at: i64,
         score: Option<f64>,
-    ) -> NewsArticle {
-        NewsArticle {
+    ) -> NewsTopic {
+        let article = NewsArticle {
             id,
             source_id,
             source_name: "Wire".into(),
@@ -301,7 +305,9 @@ mod tests {
             } else {
                 NewsAnalysisStatus::Pending
             },
-        }
+            topic_id: None,
+        };
+        build_topic(-id, &[article])
     }
 
     #[test]
@@ -348,7 +354,7 @@ mod tests {
         let tech: Vec<i64> = selection.sections[category_index(NewsCategory::Tech)]
             .items
             .iter()
-            .map(|item| item.article.id)
+            .map(|item| item.topic.representative.id)
             .collect();
         assert_eq!(tech, vec![1, 2], "科技分类上限 2，按分数取前二");
         let finance = &selection.sections[category_index(NewsCategory::Finance)];
@@ -356,7 +362,7 @@ mod tests {
             finance
                 .items
                 .iter()
-                .map(|item| item.article.id)
+                .map(|item| item.topic.representative.id)
                 .collect::<Vec<_>>(),
             vec![5, 6]
         );
@@ -399,7 +405,7 @@ mod tests {
         assert!(general.relaxed);
         let china = &selection.sections[category_index(NewsCategory::China)];
         assert!(!china.relaxed);
-        assert_eq!(china.items[0].article.id, 4);
+        assert_eq!(china.items[0].topic.representative.id, 4);
     }
 
     #[test]

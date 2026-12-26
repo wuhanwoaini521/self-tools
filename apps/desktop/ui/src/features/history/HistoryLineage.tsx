@@ -1,3 +1,7 @@
+/**
+ * @deprecated 第三期已由 ./HistoryTree 取代为正式目录树展示；本文件保留，
+ * 因为历史谱系的纯函数（groupPeriodsByEra / adjacentEventRelation 等）与回归测试仍复用它们。
+ */
 import { useEffect, useRef, type CSSProperties } from "react";
 import type {
   SemanticEventRelation,

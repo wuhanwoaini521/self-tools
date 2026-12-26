@@ -11,12 +11,13 @@
  * 组件不自己调 LLM、不持有 provider；Personal 侧由 App 的 AIPanel 承接。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowSquareOut,
   ArrowsClockwise,
   BookmarkSimple,
+  CaretDown,
   Check,
   Sparkle,
   TextT,
@@ -32,14 +33,25 @@ import type {
 } from "../../types";
 import { errorMessage, formatDateTime, formatRelativeTime } from "../../utils";
 import { newsClient } from "./newsClient";
-import type { NewsAnalyzeReport, NewsArticleWithAnalysis, NewsBrief } from "./newsClient";
+import type {
+  NewsAnalyzeReport,
+  NewsArticleWithAnalysis,
+  NewsBrief,
+  NewsClusterReport,
+  NewsTopicFields,
+} from "./newsClient";
 import { learningClient } from "../learning/learningClient";
 import { prepareRssContent, stripRssHtml, summarySnippet } from "./newsContent";
 import {
   briefDateShortLabel,
+  formatNewsClusterSummary,
   formatNewsScore,
+  isNewsTopicGroup,
   newsScoreTone,
+  newsTopicBadgeLabel,
   recentUtcDates,
+  resolveNewsGroupScore,
+  sortNewsTopicMembers,
   type NewsSort,
 } from "./newsView";
 
@@ -98,6 +110,105 @@ function ScoreAnchor({
   );
 }
 
+/** 主题组徽标：单条组不渲染（一期外观零噪音），多条组显示「N 家在报」。 */
+function NewsTopicBadge({ topic }: { topic: NewsTopicFields }) {
+  const label = newsTopicBadgeLabel(topic);
+  if (!label) return null;
+  return (
+    <span className="news-topic-badge" title={topic.score_note ?? "同一事件的多家报道"}>
+      <i aria-hidden="true" />
+      {label}
+    </span>
+  );
+}
+
+/**
+ * 主题组成员展开区：卡片正文是外层 <button>，本区为其兄弟节点，
+ * 展开/收起与原文链接都不会冒泡触发「打开文章」的卡片点击行为。
+ */
+function NewsTopicMembers({
+  topic,
+  onOpenUrl,
+}: {
+  topic: NewsTopicFields;
+  onOpenUrl: (url: string) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const panelId = useId();
+  const members = useMemo(() => sortNewsTopicMembers(topic.members), [topic.members]);
+  if (!isNewsTopicGroup(topic) || members.length === 0) return null;
+  return (
+    <div className="news-topic-panel">
+      <button
+        type="button"
+        className="news-topic-toggle"
+        aria-expanded={expanded}
+        aria-controls={panelId}
+        onClick={() => setExpanded((value) => !value)}
+      >
+        <CaretDown
+          size={12}
+          weight="bold"
+          className={expanded ? "is-open" : undefined}
+          aria-hidden="true"
+        />
+        <span>{expanded ? "收起成员" : `查看 ${members.length} 条报道`}</span>
+      </button>
+      <div
+        id={panelId}
+        className={`news-topic-members${expanded ? " is-open" : ""}`}
+        aria-hidden={!expanded}
+      >
+        <div className="news-topic-members-inner">
+          <ul className="news-topic-member-list">
+            {members.map((member) => (
+              <li
+                key={member.id}
+                className={`news-topic-member${member.is_representative ? " is-representative" : ""}`}
+              >
+                <div className="news-topic-member-meta">
+                  <span className="news-topic-member-source">{member.source}</span>
+                  {member.is_representative ? (
+                    <span className="news-topic-rep-tag">代表</span>
+                  ) : null}
+                  <span
+                    className={`news-topic-member-score score-${newsScoreTone(member.score)}`}
+                    title={`AI 评分 ${formatNewsScore(member.score)} 分`}
+                  >
+                    {formatNewsScore(member.score)}
+                  </span>
+                  {member.published_at ? (
+                    <time
+                      className="news-topic-member-time"
+                      dateTime={new Date(member.published_at * 1000).toISOString()}
+                      title={formatDateTime(member.published_at)}
+                    >
+                      {formatRelativeTime(member.published_at)}
+                    </time>
+                  ) : null}
+                </div>
+                {member.url ? (
+                  <button
+                    type="button"
+                    className="news-topic-member-title"
+                    title="打开原文"
+                    tabIndex={expanded ? 0 : -1}
+                    onClick={() => onOpenUrl(member.url)}
+                  >
+                    {member.title}
+                  </button>
+                ) : (
+                  <span className="news-topic-member-title">{member.title}</span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /** 分类（与后端 `NewsCategory` 对齐；添加新闻源时写入 `news_sources.category`）。 */
 const CATEGORY_LABELS: Record<string, string> = {
   general: "综合",
@@ -135,6 +246,7 @@ export function NewsPage({
   const [sort, setSort] = useState<NewsSort>("score");
   const [analyzing, setAnalyzing] = useState(false);
   const [analyzeReport, setAnalyzeReport] = useState<NewsAnalyzeReport | null>(null);
+  const [clusterReport, setClusterReport] = useState<NewsClusterReport | null>(null);
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
   const [recentDates] = useState<string[]>(() => recentUtcDates(7));
   const [briefDate, setBriefDate] = useState<string>(() => recentUtcDates(1)[0]);
@@ -280,26 +392,44 @@ export function NewsPage({
     void loadBrief(briefDate);
   }, [active, tab, briefDate, loadBrief]);
 
-  /** 触发一批 AI 评分：评分中禁用按钮防重复；结束后刷新列表与当前简报。 */
+  /**
+   * 触发一批 AI 评分：评分中禁用按钮防重复；评分结束后顺带触发主题聚类
+   * （失败静默不阻塞，独立按钮会打扰主流程，因此采用自动串联），
+   * 再刷新列表与当前简报。
+   */
   const analyzeNews = useCallback(async () => {
     if (analyzing || analyzeInFlightRef.current) return;
     analyzeInFlightRef.current = true;
     setAnalyzing(true);
     setAnalyzeError(null);
     setAnalyzeReport(null);
+    setClusterReport(null);
     try {
       const report = await newsClient.analyze();
       setAnalyzeReport(report);
+      let cluster: NewsClusterReport | null = null;
+      if (report.status === "completed" || report.status === "idle") {
+        try {
+          cluster = await newsClient.cluster();
+          setClusterReport(cluster);
+        } catch {
+          /* 聚类失败静默降级，不阻塞评分结果与列表刷新 */
+        }
+      }
+      const clusterText = cluster ? formatNewsClusterSummary(cluster) : "";
+      const clusterSuffix = clusterText ? ` · ${clusterText}` : "";
       if (report.status === "not_configured") {
         setNotice(report.message || "AI 未配置：请在设置 → AI 中填写 base_url 与 model");
       } else if (report.status === "busy") {
         setNotice(report.message || "已有 AI 评分批次正在运行");
       } else if (report.status === "idle") {
-        setNotice(report.message || "没有待分析的新闻");
+        setNotice((report.message || "没有待分析的新闻") + clusterSuffix);
       } else if (report.failed > 0) {
-        setNotice(`AI 评分完成：已评 ${report.analyzed} 条，失败 ${report.failed} 条`);
+        setNotice(
+          `AI 评分完成：已评 ${report.analyzed} 条，失败 ${report.failed} 条${clusterSuffix}`,
+        );
       } else {
-        setNotice(`AI 评分完成：已评 ${report.analyzed} 条`);
+        setNotice(`AI 评分完成：已评 ${report.analyzed} 条${clusterSuffix}`);
       }
       await loadStories();
       if (tab === "brief") await loadBrief(briefDate);
@@ -574,6 +704,7 @@ export function NewsPage({
 
   const briefSections = brief?.sections.filter((section) => section.items.length > 0) ?? [];
   const inBriefTab = tab === "brief";
+  const analyzeClusterSummary = clusterReport ? formatNewsClusterSummary(clusterReport) : "";
 
   return (
     <div className="news-page news-page-shell">
@@ -687,6 +818,7 @@ export function NewsPage({
                   {analyzeReport.batch_limit > 0
                     ? `（本批 ${analyzeReport.processed}/${analyzeReport.batch_limit}）`
                     : null}
+                  {analyzeClusterSummary ? ` · ${analyzeClusterSummary}` : null}
                 </span>
               )}
             </div>
@@ -813,7 +945,7 @@ export function NewsPage({
                           <article
                             className={`news-brief-entry${item.relaxed ? " is-relaxed" : ""}`}
                           >
-                            <ScoreAnchor score={item.score} large />
+                            <ScoreAnchor score={resolveNewsGroupScore(item)} large />
                             <div className="news-brief-entry-main">
                               <button
                                 type="button"
@@ -837,6 +969,7 @@ export function NewsPage({
                                 >
                                   {item.source} <ArrowSquareOut size={12} />
                                 </button>
+                                <NewsTopicBadge topic={item} />
                                 {item.published_at ? (
                                   <span>{formatRelativeTime(item.published_at)}</span>
                                 ) : null}
@@ -849,6 +982,7 @@ export function NewsPage({
                                   </span>
                                 ))}
                               </div>
+                              <NewsTopicMembers topic={item} onOpenUrl={openInBrowser} />
                             </div>
                           </article>
                         </li>
@@ -1028,67 +1162,75 @@ export function NewsPage({
                 const snippet = summarySnippet(story.summary);
                 return (
                   <li key={story.id}>
-                    <button
+                    <article
                       className={
-                        "news-story-item" +
-                        (cover ? "" : " no-media") +
+                        "news-story-card" +
                         (story.is_read ? " read" : "") +
                         (selected?.id === story.id ? " selected" : "")
                       }
-                      onClick={() => void openStory(story)}
                     >
-                      {!story.is_read && <i className="news-unread-dot" />}
-                      {cover ? (
-                        <img
-                          src={cover}
-                          alt=""
-                          loading="lazy"
-                          onLoad={() => markImageLoaded(story.id)}
-                          onError={() => markImageBroken(story.id)}
-                        />
-                      ) : null}
-                      <span className="news-story-main">
-                        <span className="news-story-head">
-                          <ScoreAnchor
-                            score={story.score}
-                            analysisStatus={story.analysis_status}
+                      <button
+                        type="button"
+                        className={"news-story-item" + (cover ? "" : " no-media")}
+                        onClick={() => void openStory(story)}
+                      >
+                        {!story.is_read && <i className="news-unread-dot" />}
+                        {cover ? (
+                          <img
+                            src={cover}
+                            alt=""
+                            loading="lazy"
+                            onLoad={() => markImageLoaded(story.id)}
+                            onError={() => markImageBroken(story.id)}
                           />
-                          <span className="news-story-heading">
-                            <span className="news-story-title">{story.title}</span>
-                            <small className="news-story-meta">
-                              {story.source}
-                              {story.author ? ` · ${story.author}` : ""}
-                              {story.published_at
-                                ? ` · ${formatRelativeTime(story.published_at)}`
-                                : ""}
-                            </small>
+                        ) : null}
+                        <span className="news-story-main">
+                          <span className="news-story-head">
+                            <ScoreAnchor
+                              score={resolveNewsGroupScore(story)}
+                              analysisStatus={story.analysis_status}
+                            />
+                            <span className="news-story-heading">
+                              <span className="news-story-title">{story.title}</span>
+                              <small className="news-story-meta">
+                                <span>
+                                  {story.source}
+                                  {story.author ? ` · ${story.author}` : ""}
+                                  {story.published_at
+                                    ? ` · ${formatRelativeTime(story.published_at)}`
+                                    : ""}
+                                </span>
+                                <NewsTopicBadge topic={story} />
+                              </small>
+                            </span>
                           </span>
+                          {story.one_liner ? (
+                            <p className="news-story-oneliner">{story.one_liner}</p>
+                          ) : snippet ? (
+                            <p className="news-story-snippet">{snippet}</p>
+                          ) : story.summary ? (
+                            <p className="news-story-snippet is-missing">源站未提供摘要</p>
+                          ) : null}
+                          {story.reason ? (
+                            <p className="news-story-reason">AI 理由：{story.reason}</p>
+                          ) : null}
+                          {story.analysis_status === "failed" ? (
+                            <p className="news-story-reason is-failed">AI 评分失败，暂无评分</p>
+                          ) : null}
+                          {story.tags && story.tags.length > 0 ? (
+                            <span className="news-story-tags">
+                              {story.tags.slice(0, 5).map((tag) => (
+                                <span className="news-tag" key={tag}>
+                                  #{tag}
+                                </span>
+                              ))}
+                            </span>
+                          ) : null}
                         </span>
-                        {story.one_liner ? (
-                          <p className="news-story-oneliner">{story.one_liner}</p>
-                        ) : snippet ? (
-                          <p className="news-story-snippet">{snippet}</p>
-                        ) : story.summary ? (
-                          <p className="news-story-snippet is-missing">源站未提供摘要</p>
-                        ) : null}
-                        {story.reason ? (
-                          <p className="news-story-reason">AI 理由：{story.reason}</p>
-                        ) : null}
-                        {story.analysis_status === "failed" ? (
-                          <p className="news-story-reason is-failed">AI 评分失败，暂无评分</p>
-                        ) : null}
-                        {story.tags && story.tags.length > 0 ? (
-                          <span className="news-story-tags">
-                            {story.tags.slice(0, 5).map((tag) => (
-                              <span className="news-tag" key={tag}>
-                                #{tag}
-                              </span>
-                            ))}
-                          </span>
-                        ) : null}
-                      </span>
-                      {story.starred && <BookmarkSimple size={14} weight="fill" />}
-                    </button>
+                        {story.starred && <BookmarkSimple size={14} weight="fill" />}
+                      </button>
+                      <NewsTopicMembers topic={story} onOpenUrl={openInBrowser} />
+                    </article>
                   </li>
                 );
               })}
