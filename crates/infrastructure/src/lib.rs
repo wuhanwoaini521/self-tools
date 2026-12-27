@@ -15,6 +15,7 @@ pub mod language;
 pub mod learning;
 pub mod legacy_config_migration;
 pub mod memory;
+pub mod news_fetchers;
 pub mod news_migration;
 #[cfg(test)]
 mod news_smoke;
@@ -53,6 +54,7 @@ pub use history_enrichment::EnrichmentSqliteStore;
 pub use language::{LanguageStore, SearchHit, sources};
 pub use learning::LearningStore;
 pub use memory::{MEMORY_SCHEMA_VERSION, MemorySqliteStore};
+pub use news_fetchers::fetch_news_feed;
 pub use news_migration::{NewsMigrationReport, migrate_news_from_rss};
 pub use news_store::{NEWS_SCHEMA_VERSION, NewsRepository};
 pub use personal_ai::{

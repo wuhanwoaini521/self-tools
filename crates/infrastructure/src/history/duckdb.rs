@@ -276,16 +276,33 @@ impl HistoryDuckDbRepository {
 
     pub fn get_periods(&self) -> Result<Vec<PeriodResult>, InfrastructureError> {
         self.with_connection(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT id,name_zh_cn,start_year,end_year,date_precision,description_zh_cn,quality_status,source_type,source_ids,name_raw,source_reference,
+            // 老库（backbone build 产物）可能没有 period_type 列：先探测再选择查询语句。
+            let has_period_type = connection
+                .query_row(
+                    "SELECT COUNT(*) > 0 FROM information_schema.columns
+                     WHERE table_name = 'periods' AND column_name = 'period_type'",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(false);
+            let period_type_column = if has_period_type {
+                "period_type"
+            } else {
+                "NULL::VARCHAR AS period_type"
+            };
+            let sql = format!(
+                "SELECT id,name_zh_cn,start_year,end_year,date_precision,{period_type_column},description_zh_cn,
+                        quality_status,source_type,source_ids,name_raw,source_reference,
                         (SELECT COUNT(*) FROM events e WHERE e.period_id = periods.id) AS event_count
-                 FROM periods ORDER BY start_year NULLS LAST,id",
-            ).map_err(|error| InfrastructureError::DuckDb(error.to_string()))?;
+                 FROM periods ORDER BY start_year NULLS LAST,id"
+            );
+            let mut statement = connection.prepare(&sql)
+                .map_err(|error| InfrastructureError::DuckDb(error.to_string()))?;
             let rows = statement.query_map([], |row| Ok(PeriodResult {
                 id: row.get(0)?, name_zh_cn: row.get(1)?, start_year: row.get(2)?, end_year: row.get(3)?,
-                date_precision: row.get(4)?, description_zh_cn: row.get(5)?, quality_status: row.get(6)?,
-                source_type: row.get(7)?, source_ids: row.get(8)?, name_raw: row.get(9)?, source_reference: row.get(10)?,
-                event_count: row.get(11)?,
+                date_precision: row.get(4)?, period_type: row.get(5)?, description_zh_cn: row.get(6)?,
+                quality_status: row.get(7)?, source_type: row.get(8)?, source_ids: row.get(9)?,
+                name_raw: row.get(10)?, source_reference: row.get(11)?, event_count: row.get(12)?,
             })).map_err(|error| InfrastructureError::DuckDb(error.to_string()))?;
             rows.map(|row| row.map_err(|error| InfrastructureError::DuckDb(error.to_string()))).collect()
         })

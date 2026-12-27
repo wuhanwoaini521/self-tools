@@ -400,9 +400,17 @@ impl<F: FeedFetcherPort> NewsIngestService<F> {
 
     /// 按 URL 归一化判断（`validate` 交给调用方；这里只做 scheme 检查，
     /// 与 `rss::validate_feed_url` 同一规则但属于 News 自己的校验）。
+    ///
+    /// 结构化源按 URL 约定识别（见 `NewsSourceType::detect_from_url`）：
+    /// GitHub Release 用 `https://github.com/<owner>/<repo>/releases`；
+    /// HN canonical 是 `https://news.ycombinator.com/`，同时兼容 `hn://top` 别名。
+    /// `add_source` 无需额外参数，存储层按该 URL 约定写入 `source_type`。
     fn normalize_url(url: &str) -> Result<String, NewsError> {
         let trimmed = url.trim();
-        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        if trimmed.starts_with("http://")
+            || trimmed.starts_with("https://")
+            || trimmed.eq_ignore_ascii_case("hn://top")
+        {
             Ok(trimmed.to_string())
         } else {
             Err(NewsError::Store(format!(

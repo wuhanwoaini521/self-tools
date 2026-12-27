@@ -69,6 +69,7 @@ pub fn router(
     news_ingest: Arc<dyn devtoolbox_application::news::NewsIngestPort>,
     news_analysis: Arc<devtoolbox_application::news::NewsAnalysisService>,
     news_cluster: Arc<devtoolbox_application::news::NewsClusteringService>,
+    news_enrichment: Arc<devtoolbox_application::news::NewsEnrichmentService>,
     // 学习板用例服务（与桌面端命令共用；数据在 config/study_boards.db）。
     study_board: Arc<devtoolbox_application::study_board::StudyBoardService>,
     // 跟读发音评分（V13 W2）：目标句由服务端查库，没有转写就没有分数。
@@ -604,6 +605,14 @@ pub fn router(
         .route("/api/v1/news/refresh", post(crate::news_api::refresh))
         .route("/api/v1/news/analyze", post(crate::news_api::analyze))
         .route("/api/v1/news/cluster", post(crate::news_api::cluster))
+        .route(
+            "/api/v1/news/enrich",
+            get(crate::news_api::enrich_lookup).post(crate::news_api::enrich),
+        )
+        .route(
+            "/api/v1/news/enrich/brief",
+            post(crate::news_api::enrich_brief),
+        )
         .route("/api/v1/news/brief", get(crate::news_api::brief))
         .route("/api/v1/news/headlines", get(crate::news_api::headlines))
         .route("/api/v1/news/search", get(crate::news_api::search))
@@ -755,6 +764,7 @@ pub fn router(
         .layer(axum::Extension(Arc::clone(&news_ingest)))
         .layer(axum::Extension(Arc::clone(&news_analysis)))
         .layer(axum::Extension(Arc::clone(&news_cluster)))
+        .layer(axum::Extension(Arc::clone(&news_enrichment)))
         .layer(axum::Extension(study_board))
         .layer(axum::Extension(speaking))
         .layer(axum::Extension(mining))
@@ -1320,7 +1330,8 @@ mod tests {
                 Arc::clone(&learning_os),
             ),
         );
-        let (news_service, news_analysis, news_cluster) = news_service_and_analysis();
+        let (news_service, news_analysis, news_cluster, news_enrichment) =
+            news_service_and_analysis();
         router(
             service,
             learning,
@@ -1354,6 +1365,7 @@ mod tests {
             )) as Arc<dyn devtoolbox_application::news::NewsIngestPort>,
             news_analysis,
             news_cluster,
+            news_enrichment,
             Arc::clone(&test_core().study_board),
             Arc::clone(&test_core().speaking),
             Arc::clone(&test_core().mining),
@@ -1383,6 +1395,7 @@ mod tests {
         Arc<devtoolbox_application::news::NewsService>,
         Arc<devtoolbox_application::news::NewsAnalysisService>,
         Arc<devtoolbox_application::news::NewsClusteringService>,
+        Arc<devtoolbox_application::news::NewsEnrichmentService>,
     ) {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1406,22 +1419,28 @@ mod tests {
         let _ = rubrics.ensure_defaults();
         let settings_loader: devtoolbox_runtime::history_enrichment::SettingsLoader =
             Arc::new(|| Ok(devtoolbox_core::settings::AppSettings::default()));
-        let llm = Arc::new(devtoolbox_runtime::news_analysis::NewsLlmAdapter::new(
-            reqwest::Client::new(),
-            settings_loader,
-        ));
+        let llm: Arc<dyn devtoolbox_application::news::NewsAnalysisLlmPort> =
+            Arc::new(devtoolbox_runtime::news_analysis::NewsLlmAdapter::new(
+                reqwest::Client::new(),
+                settings_loader,
+            ));
         let analysis = Arc::new(devtoolbox_application::news::NewsAnalysisService::new(
             Arc::clone(&repository),
-            Arc::clone(&llm) as Arc<dyn devtoolbox_application::news::NewsAnalysisLlmPort>,
+            Arc::clone(&llm),
             rubrics,
             devtoolbox_application::news::NewsAnalysisConfig::default(),
         ));
         let cluster = Arc::new(devtoolbox_application::news::NewsClusteringService::new(
-            repository,
-            llm,
+            Arc::clone(&repository),
+            Arc::clone(&llm),
             devtoolbox_application::news::NewsClusterConfig::default(),
         ));
-        (service, analysis, cluster)
+        let enrichment = Arc::new(devtoolbox_application::news::NewsEnrichmentService::new(
+            repository,
+            llm,
+            devtoolbox_application::news::NewsEnrichmentConfig::default(),
+        ));
+        (service, analysis, cluster, enrichment)
     }
 
     /// 设置测试替身（不碰磁盘）。
@@ -3657,5 +3676,52 @@ mod tests {
         let (status, body) = get_query(&app, "/api/v1/news/headlines?sort=random").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["code"], "invalid");
+    }
+
+    #[tokio::test]
+    async fn news_enrich_endpoints_validate_input_and_report_unconfigured() {
+        let app = test_router(false);
+
+        let (status, body) = get_query(&app, "/api/v1/news/enrich").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], "news_enrich_invalid_request");
+
+        let (status, body) = get_query(&app, "/api/v1/news/enrich?topic_key=article:1").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["found"], false);
+        assert!(body["enrichment"].is_null(), "{body}");
+
+        let (status, body) = post_json(&app, "/api/v1/news/enrich", &serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], "news_enrich_invalid_request");
+
+        let (status, body) = post_json(
+            &app,
+            "/api/v1/news/enrich",
+            &serde_json::json!({ "topic_key": "article:1" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["code"], "news_enrich_topic_not_found");
+
+        let (status, body) = post_json(
+            &app,
+            "/api/v1/news/enrich/brief?date=2024-02-29",
+            &serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "not_configured");
+        assert_eq!(body["configured"], false);
+        assert_eq!(body["requested"], 0);
+
+        let (status, body) = post_json(
+            &app,
+            "/api/v1/news/enrich/brief?date=2024-02-30",
+            &serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], "news_invalid_date");
     }
 }

@@ -19,7 +19,7 @@ impl FeedFetcherAdapter {
 
 impl FeedFetcherPort for FeedFetcherAdapter {
     async fn fetch_feed(&self, url: &str) -> Result<FetchedFeed, FeedFetchError> {
-        crate::feed_fetcher::fetch_feed(url, &self.client)
+        crate::news_fetchers::fetch_news_feed(url, &self.client)
             .await
             .map_err(|error| {
                 let (kind, message) = match &error {

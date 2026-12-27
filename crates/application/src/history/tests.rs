@@ -105,6 +105,7 @@ fn period(id: &str) -> PeriodResult {
         start_year: Some(618),
         end_year: Some(907),
         date_precision: None,
+        period_type: None,
         description_zh_cn: None,
         quality_status: None,
         source_type: None,

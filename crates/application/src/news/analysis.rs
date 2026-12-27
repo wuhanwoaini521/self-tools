@@ -92,6 +92,10 @@ impl NewsAnalysisConfig {
 pub trait NewsAnalysisLlmPort: Send + Sync {
     /// 当前设置是否足以发起模型调用。
     fn configured(&self) -> bool;
+    /// 当前模型标识（可选，仅用于增益块标记展示；默认不标记）。
+    fn model_label(&self) -> Option<String> {
+        None
+    }
     /// 发送 system + user 消息，返回 assistant 文本。
     async fn complete(&self, system_prompt: &str, user_prompt: &str) -> Result<String, String>;
 }

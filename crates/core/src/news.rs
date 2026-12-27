@@ -18,8 +18,9 @@ use serde::{Deserialize, Serialize};
 
 /// 新闻源的摄取方式（**技术属性**，不是产品分类）。
 ///
-/// 前三者复用共享 `feed_fetcher`（`FeedFetcherPort`）；`Api` 为将来接入
-/// 结构化新闻 API 预留。
+/// `Rss` / `Atom` / `JsonFeed` 复用共享 `feed_fetcher`（`FeedFetcherPort`）；
+/// `HackerNews` 走 HN 官方 Firebase API；`GitHubRelease` 走 GitHub Releases API。
+/// `Api` 为将来接入其它结构化新闻 API 预留。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NewsSourceType {
@@ -28,6 +29,8 @@ pub enum NewsSourceType {
     Atom,
     JsonFeed,
     Api,
+    HackerNews,
+    GitHubRelease,
 }
 
 impl NewsSourceType {
@@ -39,6 +42,8 @@ impl NewsSourceType {
             Self::Atom => "atom",
             Self::JsonFeed => "json_feed",
             Self::Api => "api",
+            Self::HackerNews => "hacker_news",
+            Self::GitHubRelease => "github_release",
         }
     }
 
@@ -50,9 +55,91 @@ impl NewsSourceType {
             "atom" => Some(Self::Atom),
             "json_feed" => Some(Self::JsonFeed),
             "api" => Some(Self::Api),
+            "hacker_news" => Some(Self::HackerNews),
+            "github_release" => Some(Self::GitHubRelease),
             _ => None,
         }
     }
+
+    /// 按 URL 约定自动识别源类型（add_source / seed / repair 共用）。
+    ///
+    /// - Hacker News：`https://news.ycombinator.com/`（也兼容 `hn://top` 别名）；
+    ///   选它作为 canonical 地址是因为源 URL 校验与推荐目录都要求 http(s)。
+    /// - GitHub Release：`https://github.com/<owner>/<repo>/releases`。
+    /// - 其余沿用既有行为（RSS 默认值），不猜测普通网页或 feed 地址。
+    #[must_use]
+    pub fn detect_from_url(url: &str) -> Self {
+        if is_hacker_news_url(url) {
+            Self::HackerNews
+        } else if parse_github_release_url(url).is_some() {
+            Self::GitHubRelease
+        } else {
+            Self::Rss
+        }
+    }
+}
+
+/// 是否为 Hacker News 源约定地址。
+#[must_use]
+pub fn is_hacker_news_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.eq_ignore_ascii_case("hn://top") || trimmed.eq_ignore_ascii_case("hn://top/") {
+        return true;
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if !authority.eq_ignore_ascii_case("news.ycombinator.com") {
+        return false;
+    }
+    let path = rest[authority.len()..]
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default();
+    path.trim_matches('/').is_empty()
+}
+
+/// 解析 GitHub Release 源约定 URL：`https://github.com/<owner>/<repo>/releases`。
+///
+/// 返回 `(owner, repo)`；非该约定（或非法 owner/repo）返回 `None`。
+#[must_use]
+pub fn parse_github_release_url(url: &str) -> Option<(String, String)> {
+    let trimmed = url.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let mut segments = rest.split('/');
+    let host = segments.next()?;
+    if !host.eq_ignore_ascii_case("github.com") && !host.eq_ignore_ascii_case("www.github.com") {
+        return None;
+    }
+    let mut tail: Vec<&str> = segments.collect();
+    while matches!(tail.last(), Some(segment) if segment.is_empty()) {
+        tail.pop();
+    }
+    if tail.len() != 3 || !tail[2].eq_ignore_ascii_case("releases") {
+        return None;
+    }
+    let owner = tail[0];
+    let repo = tail[1];
+    let valid_segment = |value: &str, allow_dot: bool| {
+        !value.is_empty()
+            && value != "."
+            && value != ".."
+            && value.chars().all(|ch| {
+                ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || (allow_dot && ch == '.')
+            })
+    };
+    if !valid_segment(owner, false) || !valid_segment(repo, true) {
+        return None;
+    }
+    Some((owner.to_string(), repo.to_string()))
 }
 
 /// 新闻分类（**产品语义**：News 页的栏目）。
@@ -253,6 +340,64 @@ impl NewsAnalysisStatus {
             _ => None,
         }
     }
+}
+
+/// 结构化增益块状态（背景 / 影响 / 各方讨论）。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NewsEnrichmentStatus {
+    /// 尚未生成（默认值；接口层不会把未落库的占位记录当作缓存命中）。
+    #[default]
+    Pending,
+    /// 已成功生成，三个文本块有效。
+    Ready,
+    /// 生成失败（调用或解析重试后仍失败）：文本块为空，可重试。
+    Failed,
+}
+
+impl NewsEnrichmentStatus {
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Ready => "ready",
+            Self::Failed => "failed",
+        }
+    }
+
+    #[must_use]
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw {
+            "pending" => Some(Self::Pending),
+            "ready" => Some(Self::Ready),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
+/// 新闻主题组的结构化增益块（`news_enrichments` 表）。
+///
+/// **键选择**：以 `topic_key` 字符串为唯一键（而非直接外键 `topic_id`），
+/// 因为“主题组”包含两类：已聚类主题（`topic:<topic_id>`）与未聚类单条
+/// （`article:<representative_article_id>`）。用统一字符串键可同时覆盖两类，
+/// 且在主题重聚类 / 文章后续归组时不会破坏现有 `NewsTopic` / `NewsArticle` 契约。
+///
+/// 三个字段均为中文文本；`failed` / `pending` 时为空（`None`）。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NewsEnrichment {
+    pub topic_key: String,
+    /// 背景。
+    pub background: Option<String>,
+    /// 影响。
+    pub impact: Option<String>,
+    /// 各方讨论与观点。
+    pub discussion: Option<String>,
+    /// 生成（或失败落库）时间（Unix 秒）。
+    pub generated_at: i64,
+    pub status: NewsEnrichmentStatus,
+    /// 生成所用模型标识（可选，仅展示用途）。
+    pub model: Option<String>,
 }
 
 /// 新闻文章行（`news_articles` 表；`source_name` 冗余便于列表直接展示）。
@@ -484,11 +629,19 @@ const RECOMMENDED_SOURCES: &[CatalogRow] = &[
         "2026-10-05",
     ),
     (
-        "Hacker News Front Page",
-        "https://hnrss.org/frontpage",
+        "Hacker News",
+        "https://news.ycombinator.com/",
         Some("https://news.ycombinator.com/"),
         NewsCategory::Tech,
-        "技术与创业社区每日头条（英文）",
-        "2026-10-05",
+        "HN 官方 Front Page 前 30，summary 带 ▲ points / 💬 评论数信号（英文）",
+        "2026-12-27",
+    ),
+    (
+        "GitHub Release · rust-lang/rust",
+        "https://github.com/rust-lang/rust/releases",
+        Some("https://github.com/rust-lang/rust"),
+        NewsCategory::Tech,
+        "GitHub Releases 示例源；按 https://github.com/<owner>/<repo>/releases 换成你关注的仓库",
+        "2026-12-27",
     ),
 ];

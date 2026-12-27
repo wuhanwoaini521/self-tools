@@ -10,7 +10,7 @@
 //! 类型契约在 `devtoolbox_core::news`；这里只做 re-export 便于组合根引用。
 
 use devtoolbox_core::feed::FetchedEntry;
-use devtoolbox_core::news::{NewsArticle, NewsCategory, NewsSort, NewsSource};
+use devtoolbox_core::news::{NewsArticle, NewsCategory, NewsEnrichment, NewsSort, NewsSource};
 
 use crate::news::analysis::NewsAnalysisResult;
 pub use devtoolbox_core::news::{
@@ -45,6 +45,9 @@ pub enum NewsError {
     /// 请求日期非法（简报 `date` 必须是 YYYY-MM-DD）。
     #[error("invalid news brief date: {0}")]
     InvalidDate(String),
+    /// 主题标识不存在或无法解析（增益块 `topic_key`）。
+    #[error("news topic not found: {0}")]
+    TopicNotFound(String),
 }
 
 impl NewsError {
@@ -54,7 +57,7 @@ impl NewsError {
         match self {
             Self::SourceNotFound(_) => NewsErrorKind::SourceNotFound,
             Self::ArticleNotFound(_) => NewsErrorKind::ArticleNotFound,
-            Self::Store(_) | Self::InvalidDate(_) => NewsErrorKind::Store,
+            Self::Store(_) | Self::InvalidDate(_) | Self::TopicNotFound(_) => NewsErrorKind::Store,
             Self::Fetch(_) => NewsErrorKind::Fetch,
         }
     }
@@ -304,6 +307,18 @@ pub trait NewsRepositoryPort: Send + Sync {
         _judged_at: i64,
     ) -> Result<(), String> {
         Ok(())
+    }
+
+    // ---- 结构化增益块（news_enrichments；默认实现让纯读适配器继续编译） ----
+
+    /// 读取已缓存增益块（按主题键；不存在返回 `None`）。
+    fn cached_enrichment(&self, _topic_key: &str) -> Result<Option<NewsEnrichment>, String> {
+        Ok(None)
+    }
+
+    /// 写入 / 覆盖增益块（`ready` 内容或 `failed` 状态）。
+    fn save_enrichment(&self, _enrichment: &NewsEnrichment) -> Result<(), String> {
+        Err("news enrichment is not supported by this repository".to_string())
     }
 }
 

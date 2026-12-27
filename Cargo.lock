@@ -1242,6 +1242,7 @@ dependencies = [
  "encoding_rs",
  "feed-rs",
  "flate2",
+ "futures-util",
  "parking_lot",
  "quick-xml",
  "regex",

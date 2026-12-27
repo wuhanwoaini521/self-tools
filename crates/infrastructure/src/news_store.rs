@@ -18,12 +18,12 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::error::InfrastructureError;
 use devtoolbox_application::news::analysis::NewsAnalysisResult;
 use devtoolbox_core::news::{
-    NewsAnalysisStatus, NewsArticle, NewsCategory, NewsSort, NewsSource, NewsSourceType,
-    SOURCE_STALE_AFTER_DAYS, SourceHealth,
+    NewsAnalysisStatus, NewsArticle, NewsCategory, NewsEnrichment, NewsEnrichmentStatus, NewsSort,
+    NewsSource, NewsSourceType, SOURCE_STALE_AFTER_DAYS, SourceHealth,
 };
 
-/// 当前 schema 版本（新增列时递增并补非破坏性迁移）。
-pub const NEWS_SCHEMA_VERSION: u32 = 3;
+/// 当前 schema 版本（新增列/表时递增并补非破坏性迁移）。
+pub const NEWS_SCHEMA_VERSION: u32 = 4;
 
 /// 当前 Unix 秒。
 /// 上一版目录里的死源 → 新目录里已实测可用的替代源。
@@ -83,6 +83,13 @@ const OUTDATED_SEED_SOURCES: &[(&str, &str, &str, NewsCategory)] = &[
         "https://www.thepaper.cn/rss.xml",
         "http://www.geekpark.net/rss",
         "极客公园",
+        NewsCategory::Tech,
+    ),
+    // 旧版 Hacker News 走第三方 hnrss（无评论数信号）→ 换 HN 官方 API 约定源
+    (
+        "https://hnrss.org/frontpage",
+        "https://news.ycombinator.com/",
+        "Hacker News",
         NewsCategory::Tech,
     ),
 ];
@@ -281,6 +288,15 @@ impl NewsRepository {
                 );
                 CREATE INDEX IF NOT EXISTS idx_news_topic_verdicts_topic
                     ON news_topic_verdicts(topic_id);
+                CREATE TABLE IF NOT EXISTS news_enrichments (
+                    topic_key TEXT PRIMARY KEY,
+                    background TEXT,
+                    impact TEXT,
+                    discussion TEXT,
+                    generated_at INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    model TEXT
+                );
                 CREATE TABLE IF NOT EXISTS schema_meta (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
@@ -435,9 +451,16 @@ impl NewsRepository {
                 .connection
                 .execute(
                     "UPDATE news_sources
-                     SET url = ?2, name = ?3, category = ?4, health = 'ok', last_error = NULL
+                     SET url = ?2, name = ?3, category = ?4, source_type = ?5,
+                         health = 'ok', last_error = NULL
                      WHERE url = ?1",
-                    rusqlite::params![old_url, new_url, new_name, new_category.id()],
+                    rusqlite::params![
+                        old_url,
+                        new_url,
+                        new_name,
+                        new_category.id(),
+                        NewsSourceType::detect_from_url(new_url).id(),
+                    ],
                 )
                 .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
             if affected > 0 {
@@ -484,7 +507,7 @@ impl NewsRepository {
                     rusqlite::params![
                         source.name,
                         source.url,
-                        NewsSourceType::Rss.id(),
+                        NewsSourceType::detect_from_url(&source.url).id(),
                         source.category.id(),
                         source.site_url.unwrap_or_default(),
                     ],
@@ -619,7 +642,7 @@ impl NewsRepository {
                 rusqlite::params![
                     name,
                     url,
-                    NewsSourceType::Rss.id(),
+                    NewsSourceType::detect_from_url(url).id(),
                     category.id(),
                     site_url.unwrap_or_default()
                 ],
@@ -1159,6 +1182,62 @@ impl NewsRepository {
         Ok(())
     }
 
+    // -----------------------------------------------------------------------
+    // 结构化增益块（news_enrichments；按 topic_key 缓存 / 失败可重试）
+    // -----------------------------------------------------------------------
+
+    /// 读取已缓存增益块（按主题键；不存在返回 `None`）。
+    pub fn cached_enrichment(
+        &self,
+        topic_key: &str,
+    ) -> Result<Option<NewsEnrichment>, InfrastructureError> {
+        let row = self
+            .connection
+            .query_row(
+                "SELECT topic_key, background, impact, discussion, generated_at, status, model
+                 FROM news_enrichments WHERE topic_key = ?1",
+                [topic_key],
+                |row| {
+                    Ok(NewsEnrichment {
+                        topic_key: row.get(0)?,
+                        background: row.get(1)?,
+                        impact: row.get(2)?,
+                        discussion: row.get(3)?,
+                        generated_at: row.get(4)?,
+                        status: row
+                            .get::<_, Option<String>>(5)?
+                            .and_then(|raw| NewsEnrichmentStatus::from_id(&raw))
+                            .unwrap_or_default(),
+                        model: row.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
+        Ok(row)
+    }
+
+    /// 写入 / 覆盖增益块（`ready` 内容或 `failed` 状态；按 `topic_key` 幂等）。
+    pub fn save_enrichment(&self, enrichment: &NewsEnrichment) -> Result<(), InfrastructureError> {
+        self.connection
+            .execute(
+                "INSERT OR REPLACE INTO news_enrichments
+                     (topic_key, background, impact, discussion, generated_at, status, model)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    enrichment.topic_key.as_str(),
+                    enrichment.background.as_deref(),
+                    enrichment.impact.as_deref(),
+                    enrichment.discussion.as_deref(),
+                    enrichment.generated_at,
+                    enrichment.status.id(),
+                    enrichment.model.as_deref(),
+                ],
+            )
+            .map_err(|source| InfrastructureError::Sqlite(source.to_string()))?;
+        Ok(())
+    }
+
     /// 单条新闻（`news.get_article`）。
     pub fn article_by_id(&self, id: i64) -> Result<Option<NewsArticle>, InfrastructureError> {
         let mut statement = self
@@ -1414,6 +1493,83 @@ mod tests {
                 "用户删过的源不得被 seed 回来"
             );
         }
+    }
+
+    #[test]
+    fn seeds_new_source_types_and_insert_source_detects_url_convention() {
+        let (_dir, repository) = open();
+        let sources = repository.list_sources().expect("list");
+        let hn = sources
+            .iter()
+            .find(|source| source.url == "https://news.ycombinator.com/")
+            .expect("HN seeded");
+        assert_eq!(hn.source_type, NewsSourceType::HackerNews);
+        let github = sources
+            .iter()
+            .find(|source| source.url == "https://github.com/rust-lang/rust/releases")
+            .expect("GitHub Release example seeded");
+        assert_eq!(github.source_type, NewsSourceType::GitHubRelease);
+
+        let custom_github = repository
+            .insert_source(
+                "Tokio Releases",
+                "https://github.com/tokio-rs/tokio/releases",
+                NewsCategory::Tech,
+                None,
+            )
+            .expect("insert github");
+        assert_eq!(
+            repository
+                .source_by_id(custom_github)
+                .expect("source")
+                .expect("some")
+                .source_type,
+            NewsSourceType::GitHubRelease
+        );
+        let custom_hn = repository
+            .insert_source("HN alias", "hn://top", NewsCategory::Tech, None)
+            .expect("insert hn");
+        assert_eq!(
+            repository
+                .source_by_id(custom_hn)
+                .expect("source")
+                .expect("some")
+                .source_type,
+            NewsSourceType::HackerNews
+        );
+        let rss = repository
+            .insert_source(
+                "Blog",
+                "https://blog.example/feed.xml",
+                NewsCategory::Tech,
+                None,
+            )
+            .expect("insert rss");
+        assert_eq!(
+            repository
+                .source_by_id(rss)
+                .expect("source")
+                .expect("some")
+                .source_type,
+            NewsSourceType::Rss
+        );
+
+        // 旧库未知 source_type 仍按 Rss 兜底，不因新增枚举值失败。
+        repository
+            .connection
+            .execute(
+                "UPDATE news_sources SET source_type = 'legacy_unknown' WHERE id = ?1",
+                [rss],
+            )
+            .expect("set legacy type");
+        assert_eq!(
+            repository
+                .source_by_id(rss)
+                .expect("source")
+                .expect("some")
+                .source_type,
+            NewsSourceType::Rss
+        );
     }
 
     #[test]
@@ -2074,6 +2230,57 @@ mod health_tests {
                 .health,
             SourceHealth::Ok,
             "恢复后回到 ok"
+        );
+    }
+
+    #[test]
+    fn enrichment_round_trips_overwrites_and_persists() {
+        let directory = tempdir().expect("temp dir");
+        let path = directory.path().join("news.db");
+        let failed = NewsEnrichment {
+            topic_key: "article:7".into(),
+            background: None,
+            impact: None,
+            discussion: None,
+            generated_at: 1_800_000_000,
+            status: NewsEnrichmentStatus::Failed,
+            model: None,
+        };
+        let ready = NewsEnrichment {
+            topic_key: "article:7".into(),
+            background: Some("背景".into()),
+            impact: Some("影响".into()),
+            discussion: Some("各方讨论".into()),
+            generated_at: 1_800_000_100,
+            status: NewsEnrichmentStatus::Ready,
+            model: Some("test-model".into()),
+        };
+        {
+            let repository = NewsRepository::open(&path).expect("open");
+            assert_eq!(
+                repository.cached_enrichment("article:7").expect("miss"),
+                None
+            );
+            repository.save_enrichment(&failed).expect("save failed");
+            assert_eq!(
+                repository
+                    .cached_enrichment("article:7")
+                    .expect("read failed"),
+                Some(failed.clone())
+            );
+            repository.save_enrichment(&ready).expect("overwrite ready");
+            assert_eq!(
+                repository
+                    .cached_enrichment("article:7")
+                    .expect("read ready"),
+                Some(ready.clone())
+            );
+        }
+        // 重开：幂等迁移不破坏已有增益数据。
+        let reopened = NewsRepository::open(&path).expect("reopen");
+        assert_eq!(
+            reopened.cached_enrichment("article:7").expect("persisted"),
+            Some(ready)
         );
     }
 

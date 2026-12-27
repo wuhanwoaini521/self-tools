@@ -17,7 +17,7 @@ import type { CommandTransport } from "../../transport";
 import { defaultTransport } from "../../transport";
 import type { NewsArticle, NewsOverview, NewsSource, RecommendedSource } from "../../types";
 import { isTauriRuntime } from "../../utils";
-import type { NewsSort } from "./newsView";
+import { NEWS_ENRICH_UNSUPPORTED_MESSAGE, type NewsSort } from "./newsView";
 
 export type NewsAnalysisStatus = "pending" | "analyzed" | "failed";
 
@@ -118,6 +118,72 @@ export interface NewsBrief {
   relaxed: boolean;
   total: number;
   sections: NewsBriefSection[];
+}
+
+/** 结构化增益块（背景 / 影响 / 各方讨论；按 topic_key 缓存）。 */
+export interface NewsEnrichment {
+  topic_key: string;
+  background: string | null;
+  impact: string | null;
+  discussion: string | null;
+  generated_at: number | null;
+  status: "ready" | "pending" | "failed" | string;
+  model: string | null;
+}
+
+/** `POST /api/v1/news/enrich` 单条生成结果。 */
+export interface NewsEnrichOutcome {
+  status: "ready" | "cached" | "failed" | "not_configured" | string;
+  configured: boolean;
+  cached: boolean;
+  topic_key: string;
+  enrichment: NewsEnrichment | null;
+  message: string;
+}
+
+/** `GET /api/v1/news/enrich?topic_key=...` 缓存查询结果。 */
+export interface NewsEnrichLookup {
+  topic_key: string;
+  found: boolean;
+  enrichment: NewsEnrichment | null;
+}
+
+/** `POST /api/v1/news/enrich/brief?date=YYYY-MM-DD&limit=N` 预生成报告。 */
+export interface NewsEnrichBriefReport {
+  status: "completed" | "not_configured" | string;
+  configured: boolean;
+  date: string;
+  requested: number;
+  generated: number;
+  cached: number;
+  failed: number;
+  concurrency: number;
+  message: string;
+}
+
+function enrichUnsupportedOutcome(topicKey: string): NewsEnrichOutcome {
+  return {
+    status: "not_configured",
+    configured: false,
+    cached: false,
+    topic_key: topicKey,
+    enrichment: null,
+    message: NEWS_ENRICH_UNSUPPORTED_MESSAGE,
+  };
+}
+
+function enrichUnsupportedBrief(date: string): NewsEnrichBriefReport {
+  return {
+    status: "not_configured",
+    configured: false,
+    date,
+    requested: 0,
+    generated: 0,
+    cached: 0,
+    failed: 0,
+    concurrency: 0,
+    message: NEWS_ENRICH_UNSUPPORTED_MESSAGE,
+  };
 }
 
 async function fetchJson<T>(url: string, init: RequestInit = {}): Promise<T> {
@@ -223,6 +289,12 @@ export interface NewsClient {
   cluster(rebuild?: boolean): Promise<NewsClusterReport>;
   /** 每日简报（缺省 = 当前 UTC 日）。 */
   brief(date?: string): Promise<NewsBrief>;
+  /** 按需生成单个主题 / 单条新闻的结构化增益块（fail/未配置返回状态报告而非抛错）。 */
+  enrichTopic(topicKey: string, force?: boolean): Promise<NewsEnrichOutcome>;
+  /** 查询已缓存的增益块（未缓存 found=false）。 */
+  getEnrichment(topicKey: string): Promise<NewsEnrichLookup>;
+  /** 预生成简报 Top 条目的增益块（缺省日期 = 当前 UTC 日）。 */
+  enrichBrief(date?: string, limit?: number): Promise<NewsEnrichBriefReport>;
 }
 
 export function createNewsClient(
@@ -268,8 +340,16 @@ export function createNewsClient(
         new_articles: number;
         failures: { source: string; message: string }[];
       }>("news_refresh_now"),
-    addSource: (url, category) =>
-      transport.invoke<NewsSource>("news_add_source", { url, category }),
+    addSource: async (url, category) => {
+      const result = await transport.invoke<NewsSource | { source: NewsSource }>(
+        "news_add_source",
+        { url, category },
+      );
+      if (result && typeof result === "object" && "source" in result) {
+        return result.source;
+      }
+      return result;
+    },
     removeSource: (sourceId) =>
       transport.invoke<void>("news_remove_source", { sourceId }),
     setCategory: (sourceId, category) =>
@@ -293,6 +373,36 @@ export function createNewsClient(
       fetchJson<NewsBrief>(
         `/api/v1/news/brief${date ? `?date=${encodeURIComponent(date)}` : ""}`,
       ),
+    enrichTopic: async (topicKey, force = false) => {
+      if (transport.isTauriRuntime()) return enrichUnsupportedOutcome(topicKey);
+      return fetchJson<NewsEnrichOutcome>("/api/v1/news/enrich", {
+        method: "POST",
+        body: JSON.stringify({ topic_key: topicKey, force: Boolean(force) }),
+      });
+    },
+    getEnrichment: async (topicKey) => {
+      if (transport.isTauriRuntime()) {
+        return { topic_key: topicKey, found: false, enrichment: null };
+      }
+      return fetchJson<NewsEnrichLookup>(
+        `/api/v1/news/enrich?topic_key=${encodeURIComponent(topicKey)}`,
+      );
+    },
+    enrichBrief: async (date, limit) => {
+      if (transport.isTauriRuntime()) {
+        return enrichUnsupportedBrief(date ?? "");
+      }
+      const parts: string[] = [];
+      if (date) parts.push(`date=${encodeURIComponent(date)}`);
+      if (typeof limit === "number" && Number.isFinite(limit) && limit > 0) {
+        parts.push(`limit=${Math.floor(limit)}`);
+      }
+      const query = parts.length > 0 ? `?${parts.join("&")}` : "";
+      return fetchJson<NewsEnrichBriefReport>(
+        `/api/v1/news/enrich/brief${query}`,
+        { method: "POST", body: JSON.stringify({}) },
+      );
+    },
   };
 }
 

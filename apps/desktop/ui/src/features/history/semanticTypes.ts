@@ -5,6 +5,7 @@ export interface SemanticPeriod {
   start_year: number | null;
   end_year: number | null;
   date_precision?: string | null;
+  period_type?: string | null;
   description_zh_cn?: string | null;
   quality_status?: string | null;
   source_type?: string | null;

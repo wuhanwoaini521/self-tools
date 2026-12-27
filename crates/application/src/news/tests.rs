@@ -27,6 +27,7 @@ struct FakeNewsStore {
     articles: Vec<NewsArticle>,
     topics: HashMap<i64, devtoolbox_core::news::NewsTopic>,
     verdicts: HashMap<(i64, i64), bool>,
+    enrichments: HashMap<String, devtoolbox_core::news::NewsEnrichment>,
     next_source_id: i64,
     next_article_id: i64,
     next_topic_id: i64,
@@ -604,6 +605,23 @@ impl NewsRepositoryPort for FakeNewsRepository {
         self.lock().verdicts.insert(key, same_event);
         Ok(())
     }
+
+    fn cached_enrichment(
+        &self,
+        topic_key: &str,
+    ) -> Result<Option<devtoolbox_core::news::NewsEnrichment>, String> {
+        Ok(self.lock().enrichments.get(topic_key).cloned())
+    }
+
+    fn save_enrichment(
+        &self,
+        enrichment: &devtoolbox_core::news::NewsEnrichment,
+    ) -> Result<(), String> {
+        self.lock()
+            .enrichments
+            .insert(enrichment.topic_key.clone(), enrichment.clone());
+        Ok(())
+    }
 }
 
 /// 脚本化抓取器：按 URL 返回预设结果；未配置的 URL 默认失败。
@@ -949,6 +967,29 @@ fn recommended_sources_are_well_formed_and_cover_every_category() {
     let before = urls.len();
     urls.dedup();
     assert_eq!(before, urls.len(), "推荐目录里有重复 URL");
+}
+
+#[test]
+fn news_source_type_ids_round_trip_including_new_sources() {
+    for source_type in [
+        NewsSourceType::Rss,
+        NewsSourceType::Atom,
+        NewsSourceType::JsonFeed,
+        NewsSourceType::Api,
+        NewsSourceType::HackerNews,
+        NewsSourceType::GitHubRelease,
+    ] {
+        assert_eq!(
+            NewsSourceType::from_id(source_type.id()),
+            Some(source_type),
+            "id/from_id 必须往返稳定：{}",
+            source_type.id()
+        );
+    }
+    assert_eq!(NewsSourceType::HackerNews.id(), "hacker_news");
+    assert_eq!(NewsSourceType::GitHubRelease.id(), "github_release");
+    // 旧库/未知值不 panic，由存储层回退默认 Rss。
+    assert_eq!(NewsSourceType::from_id("unknown_legacy_type"), None);
 }
 
 #[test]
@@ -1422,4 +1463,284 @@ fn auto_cluster_runs_after_analysis_batch() {
             .iter()
             .all(|article| article.topic_id.is_some())
     );
+}
+
+// ---------------------------------------------------------------------------
+// 结构化增益块（enrichment）
+// ---------------------------------------------------------------------------
+
+fn enrichment_service(
+    store: &Arc<FakeNewsRepository>,
+    llm: Arc<ScriptedNewsLlm>,
+) -> crate::news::enrichment::NewsEnrichmentService {
+    crate::news::enrichment::NewsEnrichmentService::new(
+        Arc::clone(store) as Arc<dyn NewsRepositoryPort>,
+        llm,
+        crate::news::enrichment::NewsEnrichmentConfig::default(),
+    )
+}
+
+fn valid_enrichment_json(background: &str) -> String {
+    format!(r#"{{"background":"{background}","impact":"影响说明","discussion":"各方观点"}}"#)
+}
+
+#[test]
+fn enrichment_generates_persists_caches_and_force_regenerates() {
+    let store = Arc::new(FakeNewsRepository::new());
+    let source = store.seed_source("Wire", "https://wire.example/rss", NewsCategory::Tech);
+    let ids = seed_scored(
+        &store,
+        source,
+        &[("a", "AI story", Some(1_800_000_000), Some(8.0))],
+    );
+    let key = format!("article:{}", ids[0]);
+    let llm = Arc::new(ScriptedNewsLlm::new(
+        true,
+        vec![
+            Ok(valid_enrichment_json("背景 v1")),
+            Ok(valid_enrichment_json("背景 v2")),
+        ],
+    ));
+    let enrichment = enrichment_service(&store, Arc::clone(&llm));
+
+    let first = block_on(enrichment.enrich_topic(&key, false)).expect("enrich");
+    assert_eq!(
+        first.status,
+        crate::news::enrichment::NewsEnrichmentRunStatus::Ready
+    );
+    assert!(first.configured);
+    assert!(!first.cached);
+    assert_eq!(llm.calls(), 1);
+    let saved = first.enrichment.expect("enrichment");
+    assert_eq!(saved.topic_key, key);
+    assert_eq!(saved.background.as_deref(), Some("背景 v1"));
+    assert_eq!(saved.impact.as_deref(), Some("影响说明"));
+    assert_eq!(saved.discussion.as_deref(), Some("各方观点"));
+    assert_eq!(
+        saved.status,
+        devtoolbox_core::news::NewsEnrichmentStatus::Ready
+    );
+    assert_eq!(
+        store.lock().enrichments.get(&key).map(|row| row.status),
+        Some(devtoolbox_core::news::NewsEnrichmentStatus::Ready)
+    );
+
+    // 缓存命中：直接返回已落库内容，不再调 AI。
+    let cached = block_on(enrichment.enrich_topic(&key, false)).expect("cached");
+    assert_eq!(
+        cached.status,
+        crate::news::enrichment::NewsEnrichmentRunStatus::Cached
+    );
+    assert!(cached.cached);
+    assert_eq!(llm.calls(), 1, "缓存命中不得重复调用 AI");
+    assert_eq!(
+        cached.enrichment.and_then(|row| row.background),
+        Some("背景 v1".to_string())
+    );
+
+    // force 强制重生成并覆盖。
+    let forced = block_on(enrichment.enrich_topic(&key, true)).expect("forced");
+    assert_eq!(
+        forced.status,
+        crate::news::enrichment::NewsEnrichmentRunStatus::Ready
+    );
+    assert_eq!(llm.calls(), 2);
+    assert_eq!(
+        store.lock().enrichments[&key].background.as_deref(),
+        Some("背景 v2")
+    );
+}
+
+#[test]
+fn enrichment_repairs_invalid_json_once_then_persists() {
+    let store = Arc::new(FakeNewsRepository::new());
+    let source = store.seed_source("Wire", "https://wire.example/rss", NewsCategory::Tech);
+    let ids = seed_scored(
+        &store,
+        source,
+        &[("a", "AI story", Some(1_800_000_000), Some(7.0))],
+    );
+    let key = format!("article:{}", ids[0]);
+    let llm = Arc::new(ScriptedNewsLlm::new(
+        true,
+        vec![
+            Ok("这不是 JSON".to_string()),
+            Ok(valid_enrichment_json("修复后背景")),
+        ],
+    ));
+    let enrichment = enrichment_service(&store, Arc::clone(&llm));
+    let outcome = block_on(enrichment.enrich_topic(&key, false)).expect("enrich");
+    assert_eq!(
+        outcome.status,
+        crate::news::enrichment::NewsEnrichmentRunStatus::Ready
+    );
+    assert_eq!(llm.calls(), 2, "JSON 解析失败必须修复重试一次");
+    assert_eq!(
+        store.lock().enrichments[&key].background.as_deref(),
+        Some("修复后背景")
+    );
+}
+
+#[test]
+fn enrichment_failure_saves_failed_and_is_retryable() {
+    let store = Arc::new(FakeNewsRepository::new());
+    let source = store.seed_source("Wire", "https://wire.example/rss", NewsCategory::Tech);
+    let ids = seed_scored(
+        &store,
+        source,
+        &[("a", "AI story", Some(1_800_000_000), Some(7.0))],
+    );
+    let key = format!("article:{}", ids[0]);
+    let llm = Arc::new(ScriptedNewsLlm::new(
+        true,
+        vec![
+            Ok("bad json".to_string()),
+            Ok("still bad".to_string()),
+            Ok(valid_enrichment_json("重试成功")),
+        ],
+    ));
+    let enrichment = enrichment_service(&store, Arc::clone(&llm));
+
+    let failed = block_on(enrichment.enrich_topic(&key, false)).expect("degrade");
+    assert_eq!(
+        failed.status,
+        crate::news::enrichment::NewsEnrichmentRunStatus::Failed
+    );
+    assert_eq!(llm.calls(), 2);
+    let stored_failed = store.lock().enrichments[&key].clone();
+    assert_eq!(
+        stored_failed.status,
+        devtoolbox_core::news::NewsEnrichmentStatus::Failed
+    );
+    assert_eq!(stored_failed.background, None);
+    assert_eq!(stored_failed.impact, None);
+    assert_eq!(stored_failed.discussion, None);
+    assert!(stored_failed.generated_at > 0);
+
+    // failed 状态可重试（不需要 force）。
+    let retried = block_on(enrichment.enrich_topic(&key, false)).expect("retry");
+    assert_eq!(
+        retried.status,
+        crate::news::enrichment::NewsEnrichmentRunStatus::Ready
+    );
+    assert_eq!(llm.calls(), 3);
+    assert_eq!(
+        store.lock().enrichments[&key].background.as_deref(),
+        Some("重试成功")
+    );
+}
+
+#[test]
+fn enrichment_llm_error_degrades_to_failed_record() {
+    let store = Arc::new(FakeNewsRepository::new());
+    let source = store.seed_source("Wire", "https://wire.example/rss", NewsCategory::Tech);
+    let ids = seed_scored(
+        &store,
+        source,
+        &[("a", "AI story", Some(1_800_000_000), Some(7.0))],
+    );
+    let key = format!("article:{}", ids[0]);
+    let llm = Arc::new(ScriptedNewsLlm::new(
+        true,
+        vec![Err("provider down".into())],
+    ));
+    let enrichment = enrichment_service(&store, Arc::clone(&llm));
+    let outcome = block_on(enrichment.enrich_topic(&key, false)).expect("degrade");
+    assert_eq!(
+        outcome.status,
+        crate::news::enrichment::NewsEnrichmentRunStatus::Failed
+    );
+    assert_eq!(llm.calls(), 1, "调用失败不做无意义修复重试");
+    assert_eq!(
+        store.lock().enrichments[&key].status,
+        devtoolbox_core::news::NewsEnrichmentStatus::Failed
+    );
+}
+
+#[test]
+fn enrichment_not_configured_returns_status_without_ai_call() {
+    let store = Arc::new(FakeNewsRepository::new());
+    let source = store.seed_source("Wire", "https://wire.example/rss", NewsCategory::Tech);
+    let ids = seed_scored(
+        &store,
+        source,
+        &[("a", "AI story", Some(1_800_000_000), Some(7.0))],
+    );
+    let key = format!("article:{}", ids[0]);
+    let llm = Arc::new(ScriptedNewsLlm::new(false, vec![]));
+    let enrichment = enrichment_service(&store, Arc::clone(&llm));
+    let outcome = block_on(enrichment.enrich_topic(&key, false)).expect("status");
+    assert_eq!(
+        outcome.status,
+        crate::news::enrichment::NewsEnrichmentRunStatus::NotConfigured
+    );
+    assert!(!outcome.configured);
+    assert!(outcome.enrichment.is_none());
+    assert_eq!(llm.calls(), 0);
+    assert!(store.lock().enrichments.is_empty(), "未配置不得写失败缓存");
+}
+
+#[test]
+fn enrichment_prewarm_brief_limits_top_and_skips_cached() {
+    let store = Arc::new(FakeNewsRepository::new());
+    let source = store.seed_source("Wire", "https://wire.example/rss", NewsCategory::Tech);
+    let day = 1_709_164_800; // 2024-02-29 UTC
+    let ids = seed_scored(
+        &store,
+        source,
+        &[
+            ("a", "高分一", Some(day + 3_600), Some(9.0)),
+            ("b", "高分二", Some(day + 7_200), Some(8.0)),
+            ("c", "低分三", Some(day + 10_800), Some(7.0)),
+        ],
+    );
+    let llm = Arc::new(ScriptedNewsLlm::new(
+        true,
+        vec![
+            Ok(valid_enrichment_json("背景 a")),
+            Ok(valid_enrichment_json("背景 b")),
+        ],
+    ));
+    let enrichment = enrichment_service(&store, Arc::clone(&llm));
+    let report =
+        block_on(enrichment.enrich_brief(Some("2024-02-29"), Some(2), false)).expect("prewarm");
+    assert_eq!(
+        report.status,
+        crate::news::enrichment::NewsEnrichBriefStatus::Completed
+    );
+    assert_eq!(report.requested, 2, "limit 只取简报 Top 2");
+    assert_eq!(report.generated, 2);
+    assert_eq!(report.cached, 0);
+    assert_eq!(report.failed, 0);
+    assert_eq!(llm.calls(), 2);
+    let cached_keys: Vec<String> = {
+        let state = store.lock();
+        let mut keys: Vec<String> = state.enrichments.keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    let mut expected = vec![format!("article:{}", ids[0]), format!("article:{}", ids[1])];
+    expected.sort();
+    assert_eq!(cached_keys, expected, "只预生成分数最高的两条");
+
+    // 再次预生成：全部命中缓存，不再调用 AI。
+    let second = block_on(enrichment.enrich_brief(Some("2024-02-29"), Some(2), false))
+        .expect("second prewarm");
+    assert_eq!(second.requested, 2);
+    assert_eq!(second.generated, 0);
+    assert_eq!(second.cached, 2, "预生成必须跳过已缓存条目");
+    assert_eq!(second.failed, 0);
+    assert_eq!(llm.calls(), 2);
+
+    // 未配置：明确 not_configured 状态，不调用 AI。
+    let offline_llm = Arc::new(ScriptedNewsLlm::new(false, vec![]));
+    let offline = enrichment_service(&store, Arc::clone(&offline_llm));
+    let report =
+        block_on(offline.enrich_brief(Some("2024-02-29"), Some(2), false)).expect("not configured");
+    assert_eq!(
+        report.status,
+        crate::news::enrichment::NewsEnrichBriefStatus::NotConfigured
+    );
+    assert!(!report.configured);
+    assert_eq!(offline_llm.calls(), 0);
 }

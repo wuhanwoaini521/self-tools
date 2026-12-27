@@ -78,6 +78,8 @@ pub struct AppCore {
     pub news_analysis: Arc<devtoolbox_application::news::NewsAnalysisService>,
     /// 主题聚类服务（analyze 后自动触发、`POST /api/v1/news/cluster` 手动触发）。
     pub news_cluster: Arc<devtoolbox_application::news::NewsClusteringService>,
+    /// 结构化增益块服务（按需 `POST /api/v1/news/enrich` 与简报 Top 预生成）。
+    pub news_enrichment: Arc<devtoolbox_application::news::NewsEnrichmentService>,
     pub news: Arc<dyn NewsPort>,
     pub rss_service: Arc<devtoolbox_application::rss::RssService>,
     pub rss_ingest: Arc<dyn devtoolbox_application::rss::RssIngestPort>,
@@ -230,6 +232,11 @@ impl AppCore {
             )
             .with_cluster(Arc::clone(&news_cluster)),
         );
+        let news_enrichment = Arc::new(devtoolbox_application::news::NewsEnrichmentService::new(
+            Arc::clone(&news_repository),
+            Arc::clone(&news_llm),
+            devtoolbox_application::news::NewsEnrichmentConfig::from_env(),
+        ));
         let news_ingest: Arc<dyn NewsIngestPort> = Arc::new(
             devtoolbox_application::news::NewsIngestService::new(
                 Arc::clone(&news_service),
@@ -411,6 +418,7 @@ impl AppCore {
             news_service,
             news_analysis,
             news_cluster,
+            news_enrichment,
             news,
             rss_service,
             rss_ingest,

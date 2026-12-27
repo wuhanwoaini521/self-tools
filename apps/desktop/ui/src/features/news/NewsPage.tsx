@@ -38,6 +38,8 @@ import type {
   NewsArticleWithAnalysis,
   NewsBrief,
   NewsClusterReport,
+  NewsEnrichBriefReport,
+  NewsEnrichment,
   NewsTopicFields,
 } from "./newsClient";
 import { learningClient } from "../learning/learningClient";
@@ -45,10 +47,17 @@ import { prepareRssContent, stripRssHtml, summarySnippet } from "./newsContent";
 import {
   briefDateShortLabel,
   formatNewsClusterSummary,
+  formatNewsEnrichBriefSummary,
   formatNewsScore,
+  isNewsEnrichUnsupportedMessage,
   isNewsTopicGroup,
+  NEWS_ENRICH_PROGRESS_LABEL,
+  NEWS_ENRICH_UNSUPPORTED_MESSAGE,
+  newsEnrichmentBlocks,
   newsScoreTone,
+  newsSourceTypeLabel,
   newsTopicBadgeLabel,
+  newsTopicKey,
   recentUtcDates,
   resolveNewsGroupScore,
   sortNewsTopicMembers,
@@ -73,6 +82,20 @@ function describeStale(source: NewsSource): string {
 
 /** 栏目：今日 / 每日简报 / 稍后读 / 订阅源。 */
 type NewsTab = "today" | "brief" | "starred" | "sources";
+
+type NewsEnrichmentPhase =
+  | "loading"
+  | "generating"
+  | "ready"
+  | "failed"
+  | "not_configured";
+
+interface NewsEnrichmentEntry {
+  phase: NewsEnrichmentPhase;
+  enrichment?: NewsEnrichment | null;
+  message?: string;
+  fromCache?: boolean;
+}
 
 /** 分数锚点：大号等宽数字 + 语义色（>=8 绿 / 5–7 中性 / <5 弱化 / 未评分占位）。 */
 function ScoreAnchor({
@@ -209,6 +232,158 @@ function NewsTopicMembers({
   );
 }
 
+/**
+ * 单条新闻 / 主题组的「背景 · 影响 · 讨论」增益入口。
+ *
+ * 默认收起为克制的行内小按钮；展开区按状态呈现加载、生成进度、三块结构化内容、
+ * 失败重试、AI 未配置提示或桌面端降级说明。展开动画与主题组员列表同构。
+ */
+function NewsEnrichmentPanel({
+  entry,
+  expanded,
+  onToggle,
+  onGenerate,
+}: {
+  entry?: NewsEnrichmentEntry;
+  expanded: boolean;
+  onToggle: () => void;
+  onGenerate: (force: boolean) => void;
+}) {
+  const panelId = useId();
+  const phase = entry?.phase;
+  const enrichment = phase === "ready" ? entry?.enrichment ?? null : null;
+  const blocks = enrichment ? newsEnrichmentBlocks(enrichment) : [];
+  const unsupported =
+    phase === "not_configured" && isNewsEnrichUnsupportedMessage(entry?.message);
+  return (
+    <div className="news-enrich">
+      <button
+        type="button"
+        className={`news-enrich-toggle${expanded ? " is-open" : ""}`}
+        aria-expanded={expanded}
+        aria-controls={panelId}
+        onClick={onToggle}
+      >
+        <Sparkle size={12} weight="duotone" aria-hidden="true" />
+        <span>背景 · 影响 · 讨论</span>
+        {enrichment ? (
+          <i className="news-enrich-ready-dot" role="img" aria-label="增益已生成" />
+        ) : null}
+        <CaretDown
+          size={12}
+          weight="bold"
+          className={expanded ? "is-open" : undefined}
+          aria-hidden="true"
+        />
+      </button>
+      <div
+        id={panelId}
+        className={`news-enrich-panel${expanded ? " is-open" : ""}`}
+        aria-hidden={!expanded}
+        inert={!expanded}
+      >
+        <div className="news-enrich-panel-inner">
+          <div className="news-enrich-body">
+            {!entry || phase === "loading" ? (
+              <p className="news-enrich-status" role="status">
+                <Sparkle size={13} className="spin" aria-hidden="true" />
+                <span>正在读取增益缓存…</span>
+              </p>
+            ) : phase === "generating" ? (
+              <div
+                className="news-enrich-status is-generating"
+                role="status"
+                aria-live="polite"
+              >
+                <span className="news-enrich-status-line">
+                  <Sparkle size={13} className="spin" aria-hidden="true" />
+                  <span>{NEWS_ENRICH_PROGRESS_LABEL}</span>
+                </span>
+                <span className="news-enrich-progress" aria-hidden="true">
+                  <i />
+                </span>
+              </div>
+            ) : phase === "failed" ? (
+              <div className="news-enrich-state is-error" role="status">
+                <span className="news-enrich-state-line">
+                  <Warning size={14} aria-hidden="true" />
+                  <strong>增益生成失败</strong>
+                </span>
+                <p className="news-enrich-hint">
+                  {entry.message || "AI 生成失败，可稍后重试。"}
+                </p>
+                <button
+                  type="button"
+                  className="news-enrich-action"
+                  onClick={() => onGenerate(true)}
+                >
+                  重试
+                </button>
+              </div>
+            ) : phase === "not_configured" ? (
+              <div className="news-enrich-state is-muted" role="status">
+                <span className="news-enrich-state-line">
+                  <Warning size={14} aria-hidden="true" />
+                  <strong>
+                    {unsupported ? NEWS_ENRICH_UNSUPPORTED_MESSAGE : "AI 未配置"}
+                  </strong>
+                </span>
+                <p className="news-enrich-hint">
+                  {unsupported
+                    ? "请在网页端或已连接本地数据服务的界面使用增益块。"
+                    : "请前往「设置 → AI」填写 base_url 与 model 后重试。"}
+                </p>
+                {entry.message && !unsupported ? (
+                  <p className="news-enrich-hint">{entry.message}</p>
+                ) : null}
+                {!unsupported ? (
+                  <button
+                    type="button"
+                    className="news-enrich-action"
+                    onClick={() => onGenerate(false)}
+                  >
+                    重新检查
+                  </button>
+                ) : null}
+              </div>
+            ) : enrichment ? (
+              <>
+                <div className="news-enrich-head">
+                  <span className="news-enrich-meta">
+                    {entry?.fromCache ? "缓存命中" : "AI 生成"}
+                    {enrichment.generated_at
+                      ? ` · ${formatDateTime(enrichment.generated_at)}`
+                      : ""}
+                    {enrichment.model ? ` · ${enrichment.model}` : ""}
+                  </span>
+                  <button
+                    type="button"
+                    className="news-enrich-action"
+                    onClick={() => onGenerate(true)}
+                  >
+                    重新生成
+                  </button>
+                </div>
+                <div className="news-enrich-blocks">
+                  {blocks.map((block) => (
+                    <section
+                      key={block.key}
+                      className={`news-enrich-block tone-${block.tone}`}
+                    >
+                      <span className="news-enrich-chip">{block.label}</span>
+                      <p>{block.content}</p>
+                    </section>
+                  ))}
+                </div>
+              </>
+            ) : null}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /** 分类（与后端 `NewsCategory` 对齐；添加新闻源时写入 `news_sources.category`）。 */
 const CATEGORY_LABELS: Record<string, string> = {
   general: "综合",
@@ -252,9 +427,21 @@ export function NewsPage({
   const [briefDate, setBriefDate] = useState<string>(() => recentUtcDates(1)[0]);
   const [brief, setBrief] = useState<NewsBrief | null>(null);
   const [briefLoading, setBriefLoading] = useState(false);
+  const [briefEnriching, setBriefEnriching] = useState(false);
+  const [briefEnrichReport, setBriefEnrichReport] = useState<NewsEnrichBriefReport | null>(null);
+  const [briefEnrichError, setBriefEnrichError] = useState<string | null>(null);
   const briefRequestRef = useRef(0);
+  const briefEnrichInFlightRef = useRef(false);
   const analyzeInFlightRef = useRef(false);
   const [sourceFilter, setSourceFilter] = useState<number | null>(null);
+  const [confirmingRemoveId, setConfirmingRemoveId] = useState<number | null>(null);
+  const [removingSourceId, setRemovingSourceId] = useState<number | null>(null);
+  /** 增益块状态按 topic_key 缓存，切换栏/切换日期不重复加载已加载条目。 */
+  const [enrichments, setEnrichments] = useState<Record<string, NewsEnrichmentEntry>>({});
+  const [expandedEnrich, setExpandedEnrich] = useState<Record<string, boolean>>({});
+  const enrichmentsRef = useRef<Record<string, NewsEnrichmentEntry>>({});
+  const expandedEnrichRef = useRef<Record<string, boolean>>({});
+  const enrichInFlightRef = useRef<Set<string>>(new Set());
   const [searchQuery, setSearchQuery] = useState("");
   const [searching, setSearching] = useState(false);
   const [fetchedHtml, setFetchedHtml] = useState<string | null>(null);
@@ -342,6 +529,135 @@ export function NewsPage({
     }
   }, [onUnreadChanged, setNotice]);
 
+  const loadRecommendations = useCallback(async () => {
+    try {
+      const list = await newsClient.recommended();
+      setRecommendations(list);
+    } catch (error) {
+      setNotice(errorMessage(error));
+    }
+  }, [setNotice]);
+
+  const setEnrichEntry = useCallback(
+    (topicKey: string, entry: NewsEnrichmentEntry) => {
+      enrichmentsRef.current = { ...enrichmentsRef.current, [topicKey]: entry };
+      setEnrichments((current) => ({ ...current, [topicKey]: entry }));
+    },
+    [],
+  );
+
+  /**
+   * 打开增益入口：先 GET 查缓存，未命中（或缓存非 ready）再 POST 生成；
+   * force=true 用于「重新生成」/ 失败重试，跳过缓存直接 POST。
+   */
+  const loadEnrichment = useCallback(
+    async (topicKey: string, force = false) => {
+      if (enrichInFlightRef.current.has(topicKey)) return;
+      enrichInFlightRef.current.add(topicKey);
+      try {
+        if (!force) {
+          setEnrichEntry(topicKey, { phase: "loading" });
+          const lookup = await newsClient.getEnrichment(topicKey);
+          const cached = lookup.found ? lookup.enrichment : null;
+          if (cached && cached.status === "ready") {
+            setEnrichEntry(topicKey, {
+              phase: "ready",
+              enrichment: cached,
+              fromCache: true,
+            });
+            return;
+          }
+        }
+        setEnrichEntry(topicKey, {
+          phase: "generating",
+          message: NEWS_ENRICH_PROGRESS_LABEL,
+        });
+        const outcome = await newsClient.enrichTopic(topicKey, force);
+        if (outcome.status === "ready" || outcome.status === "cached") {
+          if (outcome.enrichment) {
+            setEnrichEntry(topicKey, {
+              phase: "ready",
+              enrichment: outcome.enrichment,
+              fromCache: outcome.status === "cached" || outcome.cached,
+            });
+          } else {
+            setEnrichEntry(topicKey, {
+              phase: "failed",
+              message: outcome.message || "增益生成失败，可稍后重试。",
+            });
+          }
+        } else if (outcome.status === "not_configured") {
+          setEnrichEntry(topicKey, {
+            phase: "not_configured",
+            message:
+              outcome.message ||
+              "AI 未配置：请在设置 → AI 中填写 base_url 与 model",
+          });
+        } else {
+          setEnrichEntry(topicKey, {
+            phase: "failed",
+            message: outcome.message || `增益生成失败（${outcome.status}），可重试。`,
+          });
+        }
+      } catch (error) {
+        const message = errorMessage(error);
+        setEnrichEntry(topicKey, {
+          phase: isNewsEnrichUnsupportedMessage(message)
+            ? "not_configured"
+            : "failed",
+          message,
+        });
+      } finally {
+        enrichInFlightRef.current.delete(topicKey);
+      }
+    },
+    [setEnrichEntry],
+  );
+
+  const toggleEnrich = useCallback(
+    (topicKey: string) => {
+      const nextOpen = !expandedEnrichRef.current[topicKey];
+      const nextExpanded = { ...expandedEnrichRef.current, [topicKey]: nextOpen };
+      expandedEnrichRef.current = nextExpanded;
+      setExpandedEnrich(nextExpanded);
+      if (nextOpen && !enrichmentsRef.current[topicKey]) {
+        void loadEnrichment(topicKey, false);
+      }
+    },
+    [loadEnrichment],
+  );
+
+  /** 预生成完成后刷新所有已展开项的缓存（只 GET，不重复触发生成）。 */
+  const refreshExpandedEnrichments = useCallback(async () => {
+    const keys = Object.keys(expandedEnrichRef.current).filter(
+      (key) => expandedEnrichRef.current[key],
+    );
+    await Promise.all(
+      keys.map(async (key) => {
+        if (enrichInFlightRef.current.has(key)) return;
+        try {
+          const lookup = await newsClient.getEnrichment(key);
+          const cached = lookup.found ? lookup.enrichment : null;
+          if (!cached || cached.status !== "ready") return;
+          const existing = enrichmentsRef.current[key];
+          if (
+            existing?.phase === "ready" &&
+            existing.enrichment?.generated_at === cached.generated_at
+          ) {
+            return;
+          }
+          setEnrichEntry(key, {
+            phase: "ready",
+            enrichment: cached,
+            fromCache: true,
+          });
+        } catch {
+          /* 预生成后的缓存刷新失败不打扰用户，保留当前展示 */
+        }
+      }),
+    );
+  }, [setEnrichEntry]);
+
   const loadStories = useCallback(async () => {
     if (tab === "brief") return;
     try {
@@ -391,6 +707,44 @@ export function NewsPage({
     if (!active || tab !== "brief") return;
     void loadBrief(briefDate);
   }, [active, tab, briefDate, loadBrief]);
+
+  useEffect(() => {
+    setBriefEnrichReport(null);
+    setBriefEnrichError(null);
+  }, [briefDate]);
+
+  /** 为当前简报日期的 Top 条目预生成增益块；完成后刷新已展开项的缓存。 */
+  const pregenerateBriefEnrichment = useCallback(async () => {
+    if (briefEnrichInFlightRef.current) return;
+    briefEnrichInFlightRef.current = true;
+    setBriefEnriching(true);
+    setBriefEnrichReport(null);
+    setBriefEnrichError(null);
+    try {
+      const report = await newsClient.enrichBrief(briefDate);
+      setBriefEnrichReport(report);
+      const summary = formatNewsEnrichBriefSummary(report);
+      if (report.status === "not_configured") {
+        setNotice(
+          isNewsEnrichUnsupportedMessage(report.message)
+            ? NEWS_ENRICH_UNSUPPORTED_MESSAGE
+            : report.message || summary,
+        );
+      } else {
+        setNotice(summary);
+      }
+      if (report.status === "completed") {
+        await refreshExpandedEnrichments();
+      }
+    } catch (error) {
+      const message = errorMessage(error);
+      setBriefEnrichError(message);
+      setNotice(message);
+    } finally {
+      briefEnrichInFlightRef.current = false;
+      setBriefEnriching(false);
+    }
+  }, [briefDate, refreshExpandedEnrichments, setNotice]);
 
   /**
    * 触发一批 AI 评分：评分中禁用按钮防重复；评分结束后顺带触发主题聚类
@@ -653,21 +1007,10 @@ export function NewsPage({
   /** 推荐源只从后端目录取（URL 单一来源；不订阅 = 不抓取）。 */
   useEffect(() => {
     if (!active) return;
-    let cancelled = false;
-    void (async () => {
-      try {
-        const list = await newsClient.recommended();
-        if (!cancelled) setRecommendations(list);
-      } catch (error) {
-        if (!cancelled) setNotice(errorMessage(error));
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [active, setNotice]);
+    void loadRecommendations();
+  }, [active, loadRecommendations]);
 
-  /** 订阅一个推荐源（走 RSS 摄取层；用户显式动作才写库）。 */
+  /** 订阅一个推荐源（走统一抓取层；用户显式动作才写库）。 */
   const subscribe = useCallback(
     async (recommendation: RecommendedSource) => {
       try {
@@ -684,27 +1027,60 @@ export function NewsPage({
     [refresh, setNotice],
   );
 
-  /** 添加自定义新闻源 URL（同一个 RSS 摄取入口，kind = news）。 */
+  /** 添加自定义新闻源 URL（RSS / Hacker News / GitHub Releases，由后端自动识别类型）。 */
   const addCustomSource = useCallback(async () => {
     const url = newSourceUrl.trim();
     if (!url) return;
     setAddingSource(true);
     try {
-      const source = await newsClient.addSource(newSourceUrl.trim(), "general");
+      const source = await newsClient.addSource(url, "general");
       setNewSourceUrl("");
       setNotice(`已添加 ${source.name}`);
       await refresh();
+      await loadRecommendations();
     } catch (error) {
       setNotice(errorMessage(error));
     } finally {
       setAddingSource(false);
     }
-  }, [newSourceUrl, refresh, setNotice]);
+  }, [loadRecommendations, newSourceUrl, refresh, setNotice]);
 
+  /** 移除订阅源（新源的「开关」：移除后文章级联删除，并刷新列表/概览/推荐源）。 */
+  const removeSource = useCallback(
+    async (source: NewsSource) => {
+      if (removingSourceId !== null) return;
+      setRemovingSourceId(source.id);
+      try {
+        await newsClient.removeSource(source.id);
+        setConfirmingRemoveId(null);
+        if (sourceFilter === source.id) setSourceFilter(null);
+        setNotice(`已移除 ${source.name}`);
+        await Promise.all([loadOverview(), loadStories(), loadRecommendations()]);
+      } catch (error) {
+        setNotice(errorMessage(error));
+      } finally {
+        setRemovingSourceId(null);
+      }
+    },
+    [
+      loadOverview,
+      loadRecommendations,
+      loadStories,
+      removingSourceId,
+      setNotice,
+      sourceFilter,
+    ],
+  );
 
   const briefSections = brief?.sections.filter((section) => section.items.length > 0) ?? [];
   const inBriefTab = tab === "brief";
   const analyzeClusterSummary = clusterReport ? formatNewsClusterSummary(clusterReport) : "";
+  const briefEnrichSummary = briefEnrichReport
+    ? formatNewsEnrichBriefSummary(briefEnrichReport)
+    : "";
+  const briefEnrichUnsupported =
+    briefEnrichReport?.status === "not_configured" &&
+    isNewsEnrichUnsupportedMessage(briefEnrichReport.message);
 
   return (
     <div className="news-page news-page-shell">
@@ -864,21 +1240,87 @@ export function NewsPage({
                 按分类精选当日高分新闻；分数、一句话摘要与 AI 理由集中呈现，可回看近 7 日。
               </p>
             </div>
-            <div className="news-brief-dates" role="group" aria-label="选择简报日期">
-              {recentDates.map((date) => (
-                <button
-                  key={date}
-                  type="button"
-                  className={date === briefDate ? "selected" : ""}
-                  aria-pressed={date === briefDate}
-                  title={date}
-                  onClick={() => setBriefDate(date)}
-                >
-                  {briefDateShortLabel(date, recentDates[0])}
-                </button>
-              ))}
+            <div className="news-brief-head-actions">
+              <button
+                type="button"
+                className="news-brief-enrich-btn"
+                onClick={() => void pregenerateBriefEnrichment()}
+                disabled={
+                  briefEnriching ||
+                  briefLoading ||
+                  !brief ||
+                  brief.total === 0 ||
+                  briefSections.length === 0
+                }
+                aria-busy={briefEnriching}
+                title="为当前日期的简报 Top 条目预生成「背景 · 影响 · 讨论」增益"
+              >
+                <Sparkle
+                  size={14}
+                  className={briefEnriching ? "spin" : undefined}
+                  aria-hidden="true"
+                />
+                <span>{briefEnriching ? "预生成增益中…" : "预生成增益"}</span>
+              </button>
+              <div className="news-brief-dates" role="group" aria-label="选择简报日期">
+                {recentDates.map((date) => (
+                  <button
+                    key={date}
+                    type="button"
+                    className={date === briefDate ? "selected" : ""}
+                    aria-pressed={date === briefDate}
+                    title={date}
+                    onClick={() => setBriefDate(date)}
+                  >
+                    {briefDateShortLabel(date, recentDates[0])}
+                  </button>
+                ))}
+              </div>
             </div>
           </header>
+
+          {briefEnriching || briefEnrichReport || briefEnrichError ? (
+            <div
+              className={`news-brief-enrich-bar${briefEnriching ? " is-running" : ""}${
+                briefEnrichError || briefEnrichReport?.status === "not_configured"
+                  ? " is-warn"
+                  : ""
+              }`}
+              role="status"
+              aria-live="polite"
+            >
+              {briefEnriching ? (
+                <>
+                  <div className="news-analyze-line">
+                    <Sparkle size={15} className="spin" aria-hidden="true" />
+                    <strong>正在预生成增益</strong>
+                    <span>
+                      正在为 {briefDate} 的 Top 条目整理背景、影响与各方讨论…
+                    </span>
+                  </div>
+                  <div className="news-analyze-progress" aria-hidden="true">
+                    <i />
+                  </div>
+                </>
+              ) : briefEnrichError ? (
+                <div className="news-analyze-line">
+                  <Warning size={15} aria-hidden="true" />
+                  <strong>增益预生成失败</strong>
+                  <span>{briefEnrichError}</span>
+                </div>
+              ) : briefEnrichReport ? (
+                <div className="news-analyze-line">
+                  <Sparkle size={15} aria-hidden="true" />
+                  <strong>增益预生成</strong>
+                  <span>
+                    {briefEnrichUnsupported
+                      ? NEWS_ENRICH_UNSUPPORTED_MESSAGE
+                      : briefEnrichSummary}
+                  </span>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
 
           {briefLoading ? (
             <div className="news-brief-state" role="status">
@@ -940,7 +1382,9 @@ export function NewsPage({
                       ) : null}
                     </header>
                     <ul className="news-brief-list">
-                      {section.items.map((item) => (
+                      {section.items.map((item) => {
+                        const topicKey = newsTopicKey(item);
+                        return (
                         <li key={item.id}>
                           <article
                             className={`news-brief-entry${item.relaxed ? " is-relaxed" : ""}`}
@@ -983,10 +1427,17 @@ export function NewsPage({
                                 ))}
                               </div>
                               <NewsTopicMembers topic={item} onOpenUrl={openInBrowser} />
+                              <NewsEnrichmentPanel
+                                entry={enrichments[topicKey]}
+                                expanded={Boolean(expandedEnrich[topicKey])}
+                                onToggle={() => toggleEnrich(topicKey)}
+                                onGenerate={(force) => void loadEnrichment(topicKey, force)}
+                              />
                             </div>
                           </article>
                         </li>
-                      ))}
+                        );
+                      })}
                     </ul>
                   </section>
                 ))}
@@ -1055,7 +1506,13 @@ export function NewsPage({
                 <div className="news-source-row" key={source.id}>
                   <button onClick={() => { setSourceFilter(source.id); setTab("today"); }}>
                     <b>
-                      {source.name}
+                      <span className="news-source-name">{source.name}</span>
+                      <span
+                        className="news-source-type-tag"
+                        data-source-type={source.source_type}
+                      >
+                        {newsSourceTypeLabel(source.source_type)}
+                      </span>
                       {source.health !== "ok" ? (
                         <span className="news-health-tag" data-health={source.health}>
                           {HEALTH_LABELS[source.health]}
@@ -1071,6 +1528,40 @@ export function NewsPage({
                       {source.disabled_reason ? ` · ${source.disabled_reason}` : ""}
                     </small>
                   </button>
+                  {confirmingRemoveId === source.id ? (
+                    <span
+                      className="news-source-confirm"
+                      role="group"
+                      aria-label={`移除 ${source.name}`}
+                    >
+                      <button
+                        type="button"
+                        className="news-source-confirm-remove"
+                        onClick={() => void removeSource(source)}
+                        disabled={removingSourceId === source.id}
+                      >
+                        {removingSourceId === source.id ? "移除中…" : "确认移除"}
+                      </button>
+                      <button
+                        type="button"
+                        className="news-source-cancel"
+                        onClick={() => setConfirmingRemoveId(null)}
+                        disabled={removingSourceId === source.id}
+                      >
+                        取消
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="news-source-remove"
+                      onClick={() => setConfirmingRemoveId(source.id)}
+                      title={`移除 ${source.name}`}
+                      aria-label={`移除 ${source.name}`}
+                    >
+                      移除
+                    </button>
+                  )}
                 </div>
               ))}
               {sourceFilter !== null ? (
@@ -1088,8 +1579,8 @@ export function NewsPage({
                   onKeyDown={(event) => {
                     if (event.key === "Enter") void addCustomSource();
                   }}
-                  placeholder="https://example.com/feed.xml"
-                  aria-label="新闻源 URL"
+                  placeholder="RSS / HN / GitHub Releases URL"
+                  aria-label="新闻源 URL（支持 RSS、Hacker News、GitHub Releases）"
                 />
                 <button
                   onClick={() => void addCustomSource()}
@@ -1098,6 +1589,12 @@ export function NewsPage({
                   {addingSource ? "添加中…" : "添加"}
                 </button>
               </div>
+              <p className="news-add-source-hint">
+                支持 RSS 地址（<code>https://example.com/feed.xml</code>）、Hacker News（
+                <code>https://news.ycombinator.com/</code> 或 <code>hn://top</code>）、
+                GitHub Releases（<code>https://github.com/&lt;owner&gt;/&lt;repo&gt;/releases</code>
+                ）；源类型由后端按 URL 自动识别。
+              </p>
 
               <h3 className="news-sources-add-title">推荐源</h3>
               {recommendations.length === 0 ? (
@@ -1160,6 +1657,7 @@ export function NewsPage({
                 const cover = story.image_url && !brokenImages.has(story.id) ? story.image_url : null;
                 // 摘要只算一次：stripRssHtml 走 DOM 解析，重复调用是白花钱。
                 const snippet = summarySnippet(story.summary);
+                const topicKey = newsTopicKey(story);
                 return (
                   <li key={story.id}>
                     <article
@@ -1230,6 +1728,12 @@ export function NewsPage({
                         {story.starred && <BookmarkSimple size={14} weight="fill" />}
                       </button>
                       <NewsTopicMembers topic={story} onOpenUrl={openInBrowser} />
+                      <NewsEnrichmentPanel
+                        entry={enrichments[topicKey]}
+                        expanded={Boolean(expandedEnrich[topicKey])}
+                        onToggle={() => toggleEnrich(topicKey)}
+                        onGenerate={(force) => void loadEnrichment(topicKey, force)}
+                      />
                     </article>
                   </li>
                 );

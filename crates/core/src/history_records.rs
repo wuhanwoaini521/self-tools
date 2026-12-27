@@ -83,6 +83,7 @@ pub struct PeriodResult {
     pub start_year: Option<i32>,
     pub end_year: Option<i32>,
     pub date_precision: Option<String>,
+    pub period_type: Option<String>,
     pub description_zh_cn: Option<String>,
     pub quality_status: Option<String>,
     pub source_type: Option<String>,

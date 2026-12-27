@@ -30,6 +30,14 @@ impl NewsAnalysisLlmPort for NewsLlmAdapter {
         }
     }
 
+    fn model_label(&self) -> Option<String> {
+        (self.settings)()
+            .ok()
+            .and_then(|settings| settings.ai.model)
+            .map(|model| model.trim().to_string())
+            .filter(|model| !model.is_empty())
+    }
+
     async fn complete(&self, system_prompt: &str, user_prompt: &str) -> Result<String, String> {
         let settings = (self.settings)()?;
         if !settings.ai.is_configured() {

@@ -15,6 +15,7 @@
 pub mod analysis;
 pub mod brief;
 pub mod cluster;
+pub mod enrichment;
 pub mod ports;
 pub mod rubric;
 pub mod service;
@@ -28,8 +29,12 @@ pub use analysis::{
 pub use brief::{BriefConfig, BriefItem, BriefSection, NewsBrief, select_brief};
 pub use cluster::{NewsClusterConfig, NewsClusterReport, NewsClusteringService};
 pub use devtoolbox_core::news::{
-    NewsAnalysisStatus, NewsArticle, NewsCategory, NewsSort, NewsSource, NewsSourceType, NewsTopic,
-    RecommendedSource, recommended_sources,
+    NewsAnalysisStatus, NewsArticle, NewsCategory, NewsEnrichment, NewsEnrichmentStatus, NewsSort,
+    NewsSource, NewsSourceType, NewsTopic, RecommendedSource, recommended_sources,
+};
+pub use enrichment::{
+    NewsEnrichBriefReport, NewsEnrichBriefStatus, NewsEnrichmentConfig, NewsEnrichmentContent,
+    NewsEnrichmentOutcome, NewsEnrichmentRunStatus, NewsEnrichmentService, topic_enrichment_key,
 };
 pub use ports::{
     NewsError, NewsErrorKind, NewsIngestPort, NewsPort, NewsRefreshFailure, NewsRefreshReport,

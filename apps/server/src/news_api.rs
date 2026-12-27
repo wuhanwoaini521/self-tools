@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use devtoolbox_application::news::{
     NewsAnalysisReport, NewsAnalysisService, NewsArticle, NewsCategory, NewsClusteringService,
-    NewsIngestPort, NewsPort, NewsService, NewsSort, NewsTopic,
+    NewsEnrichBriefReport, NewsEnrichBriefStatus, NewsEnrichment, NewsEnrichmentOutcome,
+    NewsEnrichmentRunStatus, NewsEnrichmentService, NewsError, NewsIngestPort, NewsPort,
+    NewsService, NewsSort, NewsTopic,
 };
 use serde::Deserialize;
 
@@ -180,6 +182,187 @@ pub async fn analyze(
             message: error.to_string(),
         })?;
     Ok(axum::Json(analysis_report_json(&report)))
+}
+
+/// `POST /api/v1/news/enrich` —— 按需生成单个主题组 / 单条新闻的结构化增益块。
+///
+/// body：`{"topic_key": "topic:1"}`（兼容 `topic_id: 1` 或 `topic` 字段），
+/// 可选 `force: true` 强制重生成；缓存命中（ready）直接返回不调 AI；
+/// AI 未配置返回 200 + `status=not_configured`。
+pub async fn enrich(
+    axum::Extension(enrichment): axum::Extension<Arc<NewsEnrichmentService>>,
+    body: axum::body::Bytes,
+) -> Result<axum::Json<serde_json::Value>, ApiError> {
+    let request: EnrichRequest = if body.is_empty() {
+        EnrichRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|error| ApiError {
+            code: "news_enrich_invalid_request",
+            message: format!("invalid enrich request json: {error}"),
+        })?
+    };
+    let key = enrich_topic_key(
+        request.topic_key.as_deref(),
+        request.topic.as_deref(),
+        request.topic_id,
+    )?;
+    let outcome = enrichment
+        .enrich_topic(&key, request.force.unwrap_or(false))
+        .await
+        .map_err(enrich_error)?;
+    Ok(axum::Json(enrich_outcome_json(&outcome)))
+}
+
+/// `GET /api/v1/news/enrich?topic_key=topic:1` —— 查询已缓存增益块。
+///
+/// 也接受 `topic=` 与 `topic_id=`；未缓存返回 200 `found=false`。
+pub async fn enrich_lookup(
+    axum::Extension(enrichment): axum::Extension<Arc<NewsEnrichmentService>>,
+    axum::extract::Query(query): axum::extract::Query<EnrichLookupQuery>,
+) -> Result<axum::Json<serde_json::Value>, ApiError> {
+    let key = enrich_topic_key(
+        query.topic_key.as_deref(),
+        query.topic.as_deref(),
+        query.topic_id,
+    )?;
+    let cached = enrichment.cached(&key).map_err(enrich_error)?;
+    Ok(axum::Json(serde_json::json!({
+        "topic_key": key,
+        "found": cached.is_some(),
+        "enrichment": cached.as_ref().map(enrichment_json),
+    })))
+}
+
+/// `POST /api/v1/news/enrich/brief?date=YYYY-MM-DD&limit=N[&force=1]`
+///
+/// 预生成当日简报 Top 条目的增益块（限并发，默认跳过已缓存 ready 条目）。
+pub async fn enrich_brief(
+    axum::Extension(enrichment): axum::Extension<Arc<NewsEnrichmentService>>,
+    axum::extract::Query(query): axum::extract::Query<EnrichBriefQuery>,
+    body: axum::body::Bytes,
+) -> Result<axum::Json<serde_json::Value>, ApiError> {
+    let mut date = query.date;
+    let mut limit = query.limit;
+    let mut force = query.force.as_deref().is_some_and(is_truthy);
+    if !body.is_empty() {
+        let request: EnrichBriefRequest =
+            serde_json::from_slice(&body).map_err(|error| ApiError {
+                code: "news_enrich_invalid_request",
+                message: format!("invalid enrich brief request json: {error}"),
+            })?;
+        if date.is_none() {
+            date = request.date;
+        }
+        if limit.is_none() {
+            limit = request.limit;
+        }
+        if query.force.is_none() {
+            force = request.force.unwrap_or(false);
+        }
+    }
+    let report = enrichment
+        .enrich_brief(date.as_deref(), limit, force)
+        .await
+        .map_err(|error| match error {
+            NewsError::InvalidDate(_) => ApiError {
+                code: "news_invalid_date",
+                message: error.to_string(),
+            },
+            other => enrich_error(other),
+        })?;
+    Ok(axum::Json(enrich_brief_report_json(&report)))
+}
+
+fn is_truthy(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+fn enrich_topic_key(
+    topic_key: Option<&str>,
+    topic: Option<&str>,
+    topic_id: Option<i64>,
+) -> Result<String, ApiError> {
+    let explicit = topic_key
+        .or(topic)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(value) = explicit {
+        return Ok(value.to_string());
+    }
+    if let Some(topic_id) = topic_id {
+        return Ok(format!("topic:{topic_id}"));
+    }
+    Err(ApiError {
+        code: "news_enrich_invalid_request",
+        message: "enrich 需要 topic_key（如 topic:1 / article:7）或 topic_id".to_string(),
+    })
+}
+
+fn enrich_error(error: NewsError) -> ApiError {
+    match error {
+        NewsError::TopicNotFound(_) => ApiError {
+            code: "news_enrich_topic_not_found",
+            message: error.to_string(),
+        },
+        other => ApiError {
+            code: "news_enrich_failed",
+            message: other.to_string(),
+        },
+    }
+}
+
+fn enrichment_json(enrichment: &NewsEnrichment) -> serde_json::Value {
+    serde_json::json!({
+        "topic_key": enrichment.topic_key,
+        "background": enrichment.background,
+        "impact": enrichment.impact,
+        "discussion": enrichment.discussion,
+        "generated_at": enrichment.generated_at,
+        "status": enrichment.status.id(),
+        "model": enrichment.model,
+    })
+}
+
+fn enrich_outcome_json(outcome: &NewsEnrichmentOutcome) -> serde_json::Value {
+    let message = match outcome.status {
+        NewsEnrichmentRunStatus::Ready => "增益块已生成",
+        NewsEnrichmentRunStatus::Cached => "命中已缓存增益块",
+        NewsEnrichmentRunStatus::Failed => "AI 生成失败，已记录 failed 状态，可稍后重试",
+        NewsEnrichmentRunStatus::NotConfigured => {
+            "AI provider 未配置：请在设置 → AI 中填写 base_url 与 model"
+        }
+    };
+    serde_json::json!({
+        "status": outcome.status.id(),
+        "configured": outcome.configured,
+        "cached": outcome.cached,
+        "topic_key": outcome.topic_key,
+        "enrichment": outcome.enrichment.as_ref().map(enrichment_json),
+        "message": message,
+    })
+}
+
+fn enrich_brief_report_json(report: &NewsEnrichBriefReport) -> serde_json::Value {
+    let message = match report.status {
+        NewsEnrichBriefStatus::Completed => "简报 Top 增益块预生成完成",
+        NewsEnrichBriefStatus::NotConfigured => {
+            "AI provider 未配置：请在设置 → AI 中填写 base_url 与 model"
+        }
+    };
+    serde_json::json!({
+        "status": report.status.id(),
+        "configured": report.configured,
+        "date": report.date,
+        "requested": report.requested,
+        "generated": report.generated,
+        "cached": report.cached,
+        "failed": report.failed,
+        "concurrency": report.concurrency,
+        "message": message,
+    })
 }
 
 /// `GET /api/v1/news/brief?date=YYYY-MM-DD`（缺省 = 当前 UTC 日）。
@@ -438,6 +621,37 @@ pub struct BriefQuery {
 #[derive(Debug, Deserialize)]
 pub struct ClusterQuery {
     pub rebuild: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct EnrichRequest {
+    pub topic_key: Option<String>,
+    pub topic: Option<String>,
+    pub topic_id: Option<i64>,
+    pub force: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EnrichLookupQuery {
+    pub topic_key: Option<String>,
+    pub topic: Option<String>,
+    pub topic_id: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EnrichBriefQuery {
+    pub date: Option<String>,
+    pub limit: Option<usize>,
+    pub force: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct EnrichBriefRequest {
+    pub date: Option<String>,
+    pub limit: Option<usize>,
+    pub force: Option<bool>,
 }
 
 /// 分类字符串 → 枚举（与桌面端 `parse_news_category` 同语义）。

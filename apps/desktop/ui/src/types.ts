@@ -212,7 +212,13 @@ export interface RefreshReport {
 // ---------- News（V12 / ADR-010：独立 bounded context） ----------
 
 /** 新闻源摄取方式（技术属性，不是产品分类）。 */
-export type NewsSourceType = "rss" | "atom" | "json_feed" | "api";
+export type NewsSourceType =
+  | "rss"
+  | "atom"
+  | "json_feed"
+  | "api"
+  | "hacker_news"
+  | "github_release";
 
 /** 新闻分类（News 页栏目）。 */
 export type NewsCategoryId = "general" | "tech" | "finance" | "world" | "china";

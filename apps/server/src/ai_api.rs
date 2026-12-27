@@ -30,11 +30,12 @@ pub struct ApiError {
 
 impl axum::response::IntoResponse for ApiError {
     fn into_response(self) -> axum::response::Response {
-        const BAD_REQUEST_CODES: [&str; 21] = [
+        const BAD_REQUEST_CODES: [&str; 22] = [
             "invalid",
             "settings_invalid",
             "news_invalid_category",
             "news_invalid_date",
+            "news_enrich_invalid_request",
             "conversation_invalid_role",
             "ai_not_configured",
             "language_invalid_mark",
@@ -54,7 +55,9 @@ impl axum::response::IntoResponse for ApiError {
             "travel_qweather_test_failed",
         ];
         let status = match self.code {
-            "not_found" | "job_not_found" => axum::http::StatusCode::NOT_FOUND,
+            "not_found" | "job_not_found" | "news_enrich_topic_not_found" => {
+                axum::http::StatusCode::NOT_FOUND
+            }
             "gateway_auth_required" => axum::http::StatusCode::UNAUTHORIZED,
             "settings_write_requires_desktop"
             | "gateway_admin_required"

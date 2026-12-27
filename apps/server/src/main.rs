@@ -336,6 +336,7 @@ async fn main() -> ExitCode {
     let news_ingest = Arc::clone(&core.news_ingest);
     let news_analysis = Arc::clone(&core.news_analysis);
     let news_cluster = Arc::clone(&core.news_cluster);
+    let news_enrichment = Arc::clone(&core.news_enrichment);
     let settings: Arc<dyn ai_api::SettingsAccess> = Arc::new(ai_api::FileSettingsAccess::new(
         std::path::Path::new(&config.data_dir),
     ));
@@ -390,6 +391,7 @@ async fn main() -> ExitCode {
         news_ingest,
         news_analysis,
         news_cluster,
+        news_enrichment,
         study_board,
         speaking,
         mining,

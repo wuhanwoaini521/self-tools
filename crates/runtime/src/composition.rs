@@ -375,7 +375,7 @@ impl FeedFetcherAdapter {
 
 impl FeedFetcherPort for FeedFetcherAdapter {
     async fn fetch_feed(&self, url: &str) -> Result<FetchedFeed, FeedFetchError> {
-        devtoolbox_infrastructure::fetch_feed(url, &self.client)
+        devtoolbox_infrastructure::fetch_news_feed(url, &self.client)
             .await
             .map_err(|error| {
                 let (kind, message) = match &error {
@@ -713,6 +713,24 @@ impl NewsRepositoryPort for NewsRepositoryAdapter {
     ) -> Result<(), String> {
         self.lock()
             .save_topic_verdict(topic_id, article_id, candidate_id, same_event, judged_at)
+            .map_err(|error| error.to_string())
+    }
+
+    fn cached_enrichment(
+        &self,
+        topic_key: &str,
+    ) -> Result<Option<devtoolbox_core::news::NewsEnrichment>, String> {
+        self.lock()
+            .cached_enrichment(topic_key)
+            .map_err(|error| error.to_string())
+    }
+
+    fn save_enrichment(
+        &self,
+        enrichment: &devtoolbox_core::news::NewsEnrichment,
+    ) -> Result<(), String> {
+        self.lock()
+            .save_enrichment(enrichment)
             .map_err(|error| error.to_string())
     }
 }
